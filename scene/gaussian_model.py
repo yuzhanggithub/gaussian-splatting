@@ -2177,7 +2177,7 @@ class GaussianModel:
         grads[grads.isnan()] = 0.0
 
         # 根据梯度和尺寸阈值进行克隆或分割操作
-        # self.densify_and_clone(grads, max_grad, extent)
+        self.densify_and_clone(grads, max_grad, extent)
         self.densify_and_split(grads, max_grad, extent)
 
         # 根据梯度和尺寸阈值进行克隆或分割操作
@@ -2197,21 +2197,8 @@ class GaussianModel:
             nearest_voxel_levels, self._xyz
         )
 
-        if torch.is_floating_point(nearest_voxel_levels):
-            nearest_voxel_levels_int = torch.round(nearest_voxel_levels).to(torch.long)
-        else:
-            nearest_voxel_levels_int = nearest_voxel_levels.to(
-                torch.long
-            )  # If it's already int, just convert
-
-        # Do the same for nearest_voxel_index if necessary
-        if torch.is_floating_point(nearest_voxel_index):
-            nearest_voxel_index_int = torch.round(nearest_voxel_index).to(torch.long)
-        else:
-            nearest_voxel_index_int = nearest_voxel_index.to(torch.long)
-
         combined_voxel_data = torch.cat(
-            [nearest_voxel_levels_int.unsqueeze(1), nearest_voxel_index_int], dim=1
+            [nearest_voxel_levels.unsqueeze(1), nearest_voxel_index], dim=1
         )
 
         unique_voxels, inverse_indices = torch.unique(
