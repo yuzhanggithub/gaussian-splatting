@@ -21,6 +21,9 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     
     Background tensor (bg_color) must be on GPU!
     """
+
+    pc.voxel_gaussian_array.set_viewpoint_camera_and_target_lod_pixel(viewpoint_camera, target_lod_pixel=10)
+    pc.voxel_gaussian_array.update_lod_visible(max_voxel_level=pc.max_voxel_level)
  
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
     screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
@@ -50,6 +53,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
 
+    # TODO(yu): modify this
     means3D = pc.get_xyz
     means2D = screenspace_points
     opacity = pc.get_opacity

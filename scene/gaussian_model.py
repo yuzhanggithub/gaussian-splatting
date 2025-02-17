@@ -46,6 +46,8 @@ class VoxelGaussianArray:
     color: torch.Tensor  # Shape: (N, C)
     parent_hashes: torch.Tensor
     children_hashes: torch.Tensor
+    lod_pixel: torch.Tensor
+    lod_visible: torch.Tensor
 
     def __init__(self):
         # Default empty initialization
@@ -64,6 +66,8 @@ class VoxelGaussianArray:
         )  # Assuming C=3
         self.parent_hashes = torch.empty(0, dtype=torch.long, device="cuda")
         self.children_hashes = torch.empty((0, 8), dtype=torch.long, device="cuda")
+        self.lod_pixel = torch.empty(0, dtype=torch.float32, device="cuda")
+        self.lod_visible = torch.empty(0, dtype=torch.bool, device="cuda")
 
     @classmethod
     def from_tensors(
@@ -77,6 +81,8 @@ class VoxelGaussianArray:
         color: torch.Tensor,
         parent_hashes: torch.Tensor,
         children_hashes: torch.Tensor,
+        lod_pixel: torch.Tensor,
+        lod_visible: torch.Tensor,
     ):
         # Initialize using the provided tensors
         instance = cls()  # Create an empty instance
@@ -89,6 +95,8 @@ class VoxelGaussianArray:
         instance.color = color
         instance.parent_hashes = parent_hashes
         instance.children_hashes = children_hashes
+        instance.lod_pixel = lod_pixel
+        instance.lod_visible = lod_visible
         return instance
 
     def assert_same_dimension(self):
@@ -117,6 +125,12 @@ class VoxelGaussianArray:
         assert num_size == self.children_hashes.size(
             0
         ), "Mismatch: combined_hash and children_hashes have different sizes."
+        assert num_size == self.lod_pixel.size(
+            0
+        ), "Mismatch: combined_hash and children_hashes have different sizes."
+        assert num_size == self.lod_visible.size(
+            0
+        ), "Mismatch: combined_hash and children_hashes have different sizes."
 
     def assert_not_empty(self):
         assert self.combined_hash.size(0) != 0
@@ -128,6 +142,8 @@ class VoxelGaussianArray:
         assert self.color.size(0) != 0
         assert self.parent_hashes.size(0) != 0
         assert self.children_hashes.size(0) != 0
+        assert self.lod_pixel.size(0) != 0
+        assert self.lod_visible.size(0) != 0
 
     def assert_is_valid(self):
         self.assert_not_empty()
@@ -172,6 +188,8 @@ class VoxelGaussianArray:
             "color",
             "parent_hashes",
             "children_hashes",
+            "lod_pixel",
+            "lod_visible",
         ]
         
         logging.debug(f"========== Print the size ==========")
@@ -182,6 +200,102 @@ class VoxelGaussianArray:
             except Exception as e:
                 logging.error(f"Error formatting {attr}: {e}")
                 logging.debug(f"{attr} raw: {value}")
+
+    def has_children_per_gaussian(self) -> torch.Tensor:
+        """
+        Returns a boolean tensor of shape (N,) indicating, for each gaussian,
+        whether it has at least one child.
+        
+        A gaussian is considered to have a child if any entry in its corresponding row
+        of 'children_hashes' is not -1.
+        
+        Returns:
+            torch.Tensor: A 1D boolean tensor of length N.
+        """
+        return (self.children_hashes != -1).any(dim=1)
+
+    def set_viewpoint_camera_and_target_lod_pixel(self, viewpoint_camera, target_lod_pixel):
+        self.viewpoint_camera = viewpoint_camera
+        self.target_lod_pixel = target_lod_pixel
+
+    def update_lod_pixel(self, viewpoint_camera):
+        image_height=int(viewpoint_camera.image_height)
+        image_width=int(viewpoint_camera.image_width)
+        tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
+        tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
+        campos=viewpoint_camera.camera_center
+        unit_pixel = min( image_height / tanfovy, image_width / tanfovx)
+
+        abs_dis_voxel_cam = torch.norm(self.voxel_based_translations - campos, dim=1)
+        logging.debug(f"abs_dis_voxel_cam, {abs_dis_voxel_cam.size()}")
+        scales = self.voxel_based_scales.squeeze(1)
+        logging.debug(f"scales, {scales.size()}")
+        abs_dis_voxel_cam = torch.min(abs_dis_voxel_cam, scales/2)
+        voxel_tanfov = scales / abs_dis_voxel_cam * 2
+        self.lod_pixel = voxel_tanfov * unit_pixel
+    
+    def update_lod_visible(self, max_voxel_level):
+        logging.debug("----- update_lod_visible ----------")
+        # Update per-voxel LOD pixel value
+        self.update_lod_pixel(self.viewpoint_camera)
+        
+        # Boolean masks (all tensors on GPU)
+        has_children_mask = self.has_children_per_gaussian()  # Shape: (N,) bool
+        logging.debug(f"has_children_mask, {has_children_mask.size()}")
+
+        self_lod_pixel_mask = self.lod_pixel > self.target_lod_pixel   # Shape: (N,) bool
+        logging.debug(f"self_lod_pixel_mask, {self_lod_pixel_mask.size()}")
+        
+        child_lod_pixel_mask = (self.lod_pixel / 2) > self.target_lod_pixel  # Shape: (N,) bool
+        logging.debug(f"child_lod_pixel_mask, {child_lod_pixel_mask.size()}")
+        
+        # Initialize lod_visible as all False, shape (N,)
+        N = self.voxel_based_scales.size(0)
+        self.lod_visible = torch.zeros(N, dtype=torch.bool, device=self.voxel_based_scales.device)
+        
+        # Start with voxels at level 0 visible
+        cur_visible_mask = (self.nearest_voxel_levels == 0) & self_lod_pixel_mask
+        logging.debug(f"cur_visible_mask, {cur_visible_mask.size()}")
+        
+        # Iterate from level 0 up to max_voxel_level (or while there are children)
+        for level in range(0, max_voxel_level + 1):
+            # Among these, which have visible children?
+            cur_visible_and_has_visible_children_mask = cur_visible_mask & has_children_mask & child_lod_pixel_mask
+            logging.debug(f"cur_visible_and_has_visible_children_mask, {cur_visible_and_has_visible_children_mask.size()}")
+            
+            # Voxels that are visible and either have no children or their children are not visible
+            cur_visible_has_no_visible_children_mask = cur_visible_mask & (~cur_visible_and_has_visible_children_mask)
+            logging.debug(f"cur_visible_has_no_visible_children_mask, {cur_visible_has_no_visible_children_mask.size()}")
+            
+            # Mark these voxels as visible
+            self.lod_visible = self.lod_visible | cur_visible_has_no_visible_children_mask
+            logging.debug(f"self.lod_visible, {self.lod_visible.size()}")
+
+            if not cur_visible_and_has_visible_children_mask.any():
+                # If no children found, break early
+                break
+            
+            # children_hashes is (N,8); extract rows for cur_visible_children
+            visible_children_hashes = self.children_hashes[cur_visible_and_has_visible_children_mask]  # (M,8)
+            logging.debug(f"visible_children_hashes, {visible_children_hashes.size()}")
+            # Remove -1 entries:
+            valid_visible_children_hashes = visible_children_hashes[visible_children_hashes != -1]
+            logging.debug(f"valid_visible_children_hashes, {valid_visible_children_hashes.size()}")
+
+            if not valid_visible_children_hashes.numel() > 0:
+                break
+            valid_visible_children_order = torch.searchsorted(
+                self.combined_hash, valid_visible_children_hashes
+            )
+            
+            # Prepare cur_level_mask for next iteration: use valid children indices
+            cur_visible_mask = torch.zeros_like(cur_visible_mask, dtype=torch.bool)
+            cur_visible_mask[valid_visible_children_order] = True
+
+            # sys.exit("debug print 284")
+               
+        
+        logging.debug("----- update_lod_visible complete ----------")
 
 
 def get_gaussian_array(gaussians: VoxelGaussianArray, sorted_order):
@@ -197,6 +311,8 @@ def get_gaussian_array(gaussians: VoxelGaussianArray, sorted_order):
         color=gaussians.color[sorted_order],
         parent_hashes=gaussians.parent_hashes[sorted_order],
         children_hashes=gaussians.children_hashes[sorted_order],
+        lod_pixel=gaussians.lod_pixel[sorted_order],
+        lod_visible=gaussians.lod_visible[sorted_order],
     )
 
 
@@ -237,6 +353,8 @@ def cat_gaussian_array(
         children_hashes=torch.cat(
             [gaussians_0.children_hashes, gaussians_1.children_hashes], dim=0
         ),
+        lod_pixel=torch.cat([gaussians_0.lod_pixel, gaussians_1.lod_pixel], dim=0),
+        lod_visible=torch.cat([gaussians_0.lod_visible, gaussians_1.lod_visible], dim=0),
     )
 
 
@@ -781,6 +899,8 @@ class GaussianModel:
 
         return query_gaussian_ids
 
+
+
     def oneupSHdegree(self):
         if self.active_sh_degree < self.max_sh_degree:
             self.active_sh_degree += 1
@@ -852,6 +972,9 @@ class GaussianModel:
         array.children_hashes = torch.full(
             (num_gaussians, 8), -1, dtype=torch.long, device="cuda"
         )
+
+        array.lod_pixel = torch.full((num_gaussians,), 0, dtype=torch.float32, device="cuda")
+        array.lod_visible = torch.full((num_gaussians,), False, dtype=torch.bool, device="cuda")
 
         return array
 
@@ -1441,6 +1564,18 @@ class GaussianModel:
                         (num_new_parents, 8),
                         -1,
                         dtype=torch.long,
+                        device=unique_gaussians.combined_hash.device,
+                    ),
+                    lod_pixel=torch.full(
+                        (num_new_parents,),
+                        0,
+                        dtype=torch.float32,
+                        device=unique_gaussians.combined_hash.device,
+                    ),
+                    lod_visible=torch.full(
+                        (num_new_parents,),
+                        False,
+                        dtype=torch.bool,
                         device=unique_gaussians.combined_hash.device,
                     ),
                 )
@@ -2175,6 +2310,8 @@ class GaussianModel:
         # 计算3D高斯中心的累积梯度并修正NaN值
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
+
+        return sys.exit("debug return here")
 
         # 根据梯度和尺寸阈值进行克隆或分割操作
         self.densify_and_clone(grads, max_grad, extent)

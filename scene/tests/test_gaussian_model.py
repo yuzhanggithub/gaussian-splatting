@@ -1,6 +1,27 @@
 import pytest
 import torch
-from scene.gaussian_model import GaussianModel, get_gaussian_array, logging
+from scene.gaussian_model import GaussianModel, VoxelGaussianArray, get_gaussian_array, logging
+
+
+def test_has_children_per_gaussian():
+    # Create a children_hashes tensor for 3 gaussians (each row represents one gaussian's 8 children)
+    # -1 indicates no child.
+    children_hashes = torch.tensor([
+        [-1, -1, -1, -1, -1, -1, -1, -1],  # No children
+        [-1,  2, -1, -1, -1, -1, -1, -1],  # Has at least one child (2)
+        [-1, -1, -1,  5, -1, -1, -1, -1]   # Has at least one child (5)
+    ], dtype=torch.long)
+
+    # Create an instance of VoxelGaussianArray and assign the tensors.
+    vga = VoxelGaussianArray()
+    vga.children_hashes = children_hashes
+    result = vga.has_children_per_gaussian()  # Expected shape: (3,)
+
+    # Expected: [False, True, True]
+    expected = torch.tensor([False, True, True], dtype=torch.bool, device=children_hashes.device)
+
+    # Assert that the result matches the expected output
+    assert torch.equal(result, expected), f"Result: {result}, Expected: {expected}"
 
 def test_get_gaussian_arrary():
     raw_translations = torch.tensor([
@@ -20,7 +41,7 @@ def test_get_gaussian_arrary():
     gaussian_array.assert_is_valid()
 
     expected_scalings = torch.tensor([
-        0.5, 0.25
+        [0.5], [0.25]
     ], dtype=torch.float32, device='cuda')
 
     new_gaussian_array = get_gaussian_array(gaussian_array, [1, 0])
