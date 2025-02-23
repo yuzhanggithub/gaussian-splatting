@@ -503,32 +503,60 @@ class GaussianModel:
     @property
     def get_scaling(self):
         return self.scaling_activation(self._scaling)
+    
+    @property
+    def get_visible_scaling(self):
+        return self.get_scaling[self.voxel_gaussian_array.lod_visible]
 
     @property
     def get_rotation(self):
         return self.rotation_activation(self._rotation)
+    
+    @property
+    def get_visible_rotation(self):
+        return self.get_rotation[self.voxel_gaussian_array.lod_visible]
 
     @property
     def get_xyz(self):
         return self._xyz
+    
+    @property
+    def get_visible_xyz(self):
+        return self.get_xyz[self.voxel_gaussian_array.lod_visible]
 
     @property
     def get_features(self):
         features_dc = self._features_dc
         features_rest = self._features_rest
         return torch.cat((features_dc, features_rest), dim=1)
+    
+    @property
+    def get_visible_features(self):
+        return self.get_features[self.voxel_gaussian_array.lod_visible]
 
     @property
     def get_features_dc(self):
         return self._features_dc
+    
+    @property
+    def get_visible_features_dc(self):
+        return self.get_features_dc[self.voxel_gaussian_array.lod_visible]
 
     @property
     def get_features_rest(self):
         return self._features_rest
+    
+    @property
+    def get_visible_features_rest(self):
+        return self.get_features_rest[self.voxel_gaussian_array.lod_visible]
 
     @property
     def get_opacity(self):
         return self.opacity_activation(self._opacity)
+    
+    @property
+    def get_visible_opacity(self):
+        return self.get_opacity[self.voxel_gaussian_array.lod_visible]
 
     @property
     def get_exposure(self):
@@ -547,6 +575,9 @@ class GaussianModel:
         return self.covariance_activation(
             self.get_scaling.repeat(1, 3), scaling_modifier, self._rotation
         )
+
+    def get_visible_covariance(self, scaling_modifier=1):
+        return self.get_covariance(scaling_modifier)[self.voxel_gaussian_array.lod_visible]
 
     def get_voxel_length(self, query_level):
         """
