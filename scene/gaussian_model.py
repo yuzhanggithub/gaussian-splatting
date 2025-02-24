@@ -261,15 +261,15 @@ class VoxelGaussianArray:
         for level in range(0, max_voxel_level + 1):
             # Among these, which have visible children?
             cur_visible_and_has_visible_children_mask = cur_visible_mask & has_children_mask & child_lod_pixel_mask
-            logging.debug(f"cur_visible_and_has_visible_children_mask, {cur_visible_and_has_visible_children_mask.size()}")
+            # logging.debug(f"cur_visible_and_has_visible_children_mask, {cur_visible_and_has_visible_children_mask.size()}")
             
             # Voxels that are visible and either have no children or their children are not visible
             cur_visible_has_no_visible_children_mask = cur_visible_mask & (~cur_visible_and_has_visible_children_mask)
-            logging.debug(f"cur_visible_has_no_visible_children_mask, {cur_visible_has_no_visible_children_mask.size()}")
+            # logging.debug(f"cur_visible_has_no_visible_children_mask, {cur_visible_has_no_visible_children_mask.size()}")
             
             # Mark these voxels as visible
             self.lod_visible = self.lod_visible | cur_visible_has_no_visible_children_mask
-            logging.debug(f"self.lod_visible, {self.lod_visible.size()}")
+            # logging.debug(f"self.lod_visible, {self.lod_visible.size()}")
 
             if not cur_visible_and_has_visible_children_mask.any():
                 # If no children found, break early
@@ -277,10 +277,11 @@ class VoxelGaussianArray:
             
             # children_hashes is (N,8); extract rows for cur_visible_children
             visible_children_hashes = self.children_hashes[cur_visible_and_has_visible_children_mask]  # (M,8)
-            logging.debug(f"visible_children_hashes, {visible_children_hashes.size()}")
+            # logging.debug(f"visible_children_hashes, {visible_children_hashes.size()}")
+
             # Remove -1 entries:
             valid_visible_children_hashes = visible_children_hashes[visible_children_hashes != -1]
-            logging.debug(f"valid_visible_children_hashes, {valid_visible_children_hashes.size()}")
+            # logging.debug(f"valid_visible_children_hashes, {valid_visible_children_hashes.size()}")
 
             if not valid_visible_children_hashes.numel() > 0:
                 break
@@ -293,7 +294,8 @@ class VoxelGaussianArray:
             cur_visible_mask[valid_visible_children_order] = True
 
             # sys.exit("debug print 284")
-               
+        
+        logging.debug(f"self.lod_visible true, {self.lod_visible.sum().item()}")
         
         logging.debug("----- update_lod_visible complete ----------")
 
@@ -2400,3 +2402,10 @@ class GaussianModel:
             viewspace_point_tensor.grad[update_filter, :2], dim=-1, keepdim=True
         )
         self.denom[update_filter] += 1
+
+    def add_lod_densification_stats(self, lod_viewspace_point_tensor, lod_update_filter):
+        # ??? local gradient may be very large/small, average gradient will more smooth.
+        self.xyz_gradient_accum[self.voxel_gaussian_array.lod_visible][lod_update_filter] += torch.norm(
+            lod_viewspace_point_tensor.grad[lod_update_filter, :2], dim=-1, keepdim=True
+        )
+        self.denom[self.voxel_gaussian_array.lod_visible][lod_update_filter] += 1

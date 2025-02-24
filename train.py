@@ -110,8 +110,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         bg = torch.rand((3), device="cuda") if opt.random_background else background
 
         # 渲染当前视角的图像
+        # Note after my modification, these are only for visible gaussians.
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp)
-        image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+        image, lod_viewspace_point_tensor, lod_visibility_filter, lod_radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+        logging.debug(f"lod_visibility_filter, {lod_visibility_filter.size()}")
 
         # 计算渲染图像与真实图像之间的损失
         # Loss
@@ -170,8 +172,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             voxel_it = False
             if iteration < opt.densify_until_iter:
                 # Keep track of max radii in image-space for pruning
-                gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
-                gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
+                gaussians.max_radii2D[gaussians.voxel_gaussian_array.lod_visible][lod_visibility_filter] = torch.max(gaussians.max_radii2D[gaussians.voxel_gaussian_array.lod_visible][lod_visibility_filter], lod_radii[lod_visibility_filter])
+                gaussians.add_lod_densification_stats(lod_viewspace_point_tensor, lod_visibility_filter)
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
