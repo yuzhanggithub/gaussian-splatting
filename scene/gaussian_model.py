@@ -1010,6 +1010,63 @@ class GaussianModel:
         array.lod_visible = torch.full((num_gaussians,), False, dtype=torch.bool, device="cuda")
 
         return array
+    
+    def create_unsorted_voxel_gaussian_array(self,
+        new_xyz,
+        new_features_dc,
+        new_features_rest,
+        new_opacities,
+        new_scaling,
+        new_rotation):
+        array = VoxelGaussianArray()
+        array.nearest_voxel_levels = self.get_nearest_voxel_level(2 * new_scaling)
+
+        # scales are loged
+        array.voxel_based_scales = torch.tensor(
+            [
+                self.get_voxel_sphere_radius(level)
+                for level in array.nearest_voxel_levels
+            ]
+        ).cuda()
+        array.voxel_based_scales = torch.log(array.voxel_based_scales)[..., None]
+
+        array.voxel_based_translations = self.get_nearest_voxel_center(
+            array.nearest_voxel_levels, new_xyz
+        )
+
+        array.relative_position_index_hash = self.get_relative_position_index_hash(
+            array.nearest_voxel_levels, new_xyz
+        )
+        array.root_voxel_hash = self.get_voxel_index_as_hash(
+            self.get_root_voxel_index(new_xyz)
+        )
+
+        array.combined_hash = self.get_combined_hash(
+            array.root_voxel_hash, array.relative_position_index_hash
+        )
+
+        assert (
+            array.root_voxel_hash.shape
+            == array.nearest_voxel_levels.shape
+            == array.relative_position_index_hash.shape
+        ), f"Shapes mismatch: root_voxel_hash {array.root_voxel_hash.shape}, nearest_voxel_levels {array.nearest_voxel_levels.shape}, relative_position_index {array.relative_position_index.shape}"
+
+        num_gaussians = array.combined_hash.size(0)
+
+        # TODO(yu): double check if clone works here.
+        array.color = new_features_dc.clone()
+        array.parent_hashes = torch.full(
+            (num_gaussians,), -1, dtype=torch.long, device="cuda"
+        )
+
+        array.children_hashes = torch.full(
+            (num_gaussians, 8), -1, dtype=torch.long, device="cuda"
+        )
+
+        array.lod_pixel = torch.full((num_gaussians,), 0, dtype=torch.float32, device="cuda")
+        array.lod_visible = torch.full((num_gaussians,), False, dtype=torch.bool, device="cuda")
+
+        return array
 
     def print_summarize_voxel_hash_counts(
         self, grouped_root_voxel_hash_counts, num_bins=10
@@ -2120,6 +2177,81 @@ class GaussianModel:
                 optimizable_tensors[group["name"]] = group["params"][0]
 
         return optimizable_tensors
+    
+    def sort_tensors_in_optimizer(self, sorted_indices):
+        """
+        Reorder all optimizer parameters and their state according to the given
+        sorted_indices. Returns a dictionary of the updated parameter references,
+        keyed by group["name"] (same style as cat_tensors_to_optimizer).
+
+        We *assume* that each parameter group:
+        - Has exactly one parameter (group["params"][0]).
+        - Has a corresponding optimizer state containing "exp_avg" and "exp_avg_sq".
+        - The shapes match the parameter's shape on dimension 0.
+
+        If any assumption fails, we log a debug message and call sys.exit(1).
+        """
+        with torch.no_grad():
+            optimizable_tensors = {}
+
+            for group in self.optimizer.param_groups:
+                # cat_tensors_to_optimizer also asserts there's exactly one param
+                if len(group["params"]) != 1:
+                    logging.debug(
+                        f"sort_tensors_in_optimizer: param group '{group.get('name')}' "
+                        f"expected exactly 1 param, found {len(group['params'])}"
+                    )
+                    sys.exit(1)
+
+                param = group["params"][0]
+                group_name = group.get("name", "<unnamed>")
+
+                old_size = param.data.shape[0]
+                if old_size != sorted_indices.shape[0]:
+                    logging.debug(
+                        f"sort_tensors_in_optimizer: Parameter '{group_name}' size "
+                        f"({old_size}) does not match sorted_indices size "
+                        f"({sorted_indices.shape[0]})."
+                    )
+                    sys.exit(1)
+
+                # Reorder parameter data
+                param.data = param.data[sorted_indices]
+
+                # We assume the optimizer state is present and has exp_avg, exp_avg_sq
+                state = self.optimizer.state.get(param, None)
+                if state is None:
+                    logging.debug(
+                        f"sort_tensors_in_optimizer: No optimizer state found for param "
+                        f"in group '{group_name}'. An Adam-like state with exp_avg and "
+                        f"exp_avg_sq is expected."
+                    )
+                    sys.exit(1)
+
+                for buffer_name in ["exp_avg", "exp_avg_sq"]:
+                    if buffer_name not in state:
+                        logging.debug(
+                            f"sort_tensors_in_optimizer: Missing '{buffer_name}' in optimizer "
+                            f"state for group '{group_name}'. Adam-like optimizer state is expected."
+                        )
+                        sys.exit(1)
+
+                    if state[buffer_name].shape[0] != old_size:
+                        logging.debug(
+                            f"sort_tensors_in_optimizer: In group '{group_name}', the "
+                            f"optimizer state '{buffer_name}' has shape[0] = "
+                            f"{state[buffer_name].shape[0]}, but the param size is {old_size}."
+                        )
+                        sys.exit(1)
+
+                # Now reorder exp_avg, exp_avg_sq
+                state["exp_avg"] = state["exp_avg"][sorted_indices]
+                state["exp_avg_sq"] = state["exp_avg_sq"][sorted_indices]
+
+                # Store the sorted parameter reference
+                optimizable_tensors[group_name] = param
+
+            return optimizable_tensors       
 
     def densification_postfix(
         self,
@@ -2145,6 +2277,9 @@ class GaussianModel:
 
         # TODO(yu): not sure if we should reset all tensors' xyz and scaling?
         # 将字典中的张量连接（concatenate）成可优化的张量。这个方法的具体实现可能是将字典中的每个张量进行堆叠，以便于在优化器中进行处理。
+        new_voxel_array = self.create_unsorted_voxel_gaussian_array(new_xyz, new_features_dc,         new_features_rest,new_opacities,new_scaling,new_rotation)
+        self.voxel_gaussian_array = cat_gaussian_array(self.voxel_gaussian_array, new_voxel_array)
+
         optimizable_tensors = self.cat_tensors_to_optimizer(d)
         self._xyz = optimizable_tensors["xyz"]
         self._features_dc = optimizable_tensors["f_dc"]
@@ -2152,6 +2287,24 @@ class GaussianModel:
         self._opacity = optimizable_tensors["opacity"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
+
+        self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+
+        # TODO(yu): should be correct?
+        self.voxel_gaussian_array.assert_is_valid()
+        sorted_combined_hash, sorted_order = torch.sort(self.voxel_gaussian_array.combined_hash)
+        self.voxel_gaussian_array = get_gaussian_array(self.voxel_gaussian_array, sorted_order)
+
+
+        sorted_optimizable_tensors = self.sort_tensors_in_optimizer(sorted_order)
+        self._xyz = sorted_optimizable_tensors["xyz"]
+        self._features_dc = sorted_optimizable_tensors["f_dc"]
+        self._features_rest = sorted_optimizable_tensors["f_rest"]
+        self._opacity = sorted_optimizable_tensors["opacity"]
+        self._scaling = sorted_optimizable_tensors["scaling"]
+        self._rotation = sorted_optimizable_tensors["rotation"]
 
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
@@ -2344,10 +2497,9 @@ class GaussianModel:
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
 
-        return sys.exit("debug return here")
-
         # 根据梯度和尺寸阈值进行克隆或分割操作
         self.densify_and_clone(grads, max_grad, extent)
+        return sys.exit("debug return here")
         self.densify_and_split(grads, max_grad, extent)
 
         # 根据梯度和尺寸阈值进行克隆或分割操作
