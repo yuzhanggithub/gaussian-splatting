@@ -657,6 +657,86 @@ class GaussianModel:
         # logging.debug(f"-----get_nearest_voxel_center end-----")
 
         return nearest_center
+    
+    def get_relative_position_translation(self, relative_position_index_hash: torch.Tensor) -> torch.Tensor:
+        """
+        Computes the relative translation offsets from the relative position index hash in a fully vectorized manner.
+
+        Args:
+            relative_position_index_hash (torch.Tensor): Tensor of shape (N,) containing the relative position index hash.
+
+        Returns:
+            torch.Tensor: Tensor of shape (N, 3) containing the accumulated relative translation.
+        """
+        device = relative_position_index_hash.device
+        N = relative_position_index_hash.size(0)
+
+        # Relative position translation mapping (8 possible child positions)
+        translation_offsets = torch.tensor([
+            [0, 0, 0],
+            [-0.5, -0.5, -0.5],  # 1
+            [-0.5, -0.5,  0.5],  # 2
+            [-0.5,  0.5, -0.5],  # 3
+            [-0.5,  0.5,  0.5],  # 4
+            [ 0.5, -0.5, -0.5],  # 5
+            [ 0.5, -0.5,  0.5],  # 6
+            [ 0.5,  0.5, -0.5],  # 7
+            [ 0.5,  0.5,  0.5]   # 8
+        ], device=device)  # Shape: (8, 3)
+
+        # Generate powers of 10 for extracting digits efficiently (from 10^(level-1) to 10^0)
+        power_tens = torch.pow(10, torch.arange(8, -1, -1, device=device)).long()  # Shape: (max_levels,)
+        logging.debug(f"power_tens: {power_tens}")
+
+        # Expand dimensions for broadcasting: (max_levels, N)
+        power_tens_expanded = power_tens.view(-1, 1)  # Shape: (max_levels, 1)
+        logging.debug(f"power_tens_expanded: {power_tens_expanded}")
+
+        # Extract the digits from relative_position_index_hash for each level in a single operation
+        relative_indices = torch.div(relative_position_index_hash.unsqueeze(0), power_tens_expanded, rounding_mode='trunc') % 10
+        logging.debug(f"relative_indices: {relative_indices}")
+
+        # Get translation offsets for valid indices (masked where invalid)
+        valid_offsets = translation_offsets[relative_indices]
+        logging.debug(f"valid_offsets: {valid_offsets}")
+
+        # Compute scaling factor for each level (1 / (2^level))
+        scaling_factors = self.max_voxel_length * 1 / (2 ** torch.arange(1, 10, 1, device=device)).view(-1, 1, 1)  # Shape: (max_levels, 1, 1)
+        logging.debug(f"scaling_factors: {scaling_factors}")
+
+        # Compute weighted translation offsets and sum across levels
+        relative_translation = (valid_offsets * scaling_factors).sum(dim=0)  # Shape: (N, 3)
+        logging.debug(f"relative_translation: {relative_translation}")
+
+        return relative_translation
+    
+    def get_voxel_center(self, combined_hashes):
+        """
+        Computes the voxel center coordinates based on combined voxel hashes.
+
+        Args:
+            combined_hashes (torch.Tensor): A tensor of shape (N,) containing combined voxel hashes.
+
+        Returns:
+            torch.Tensor: A tensor of shape (N, 3) containing the voxel center coordinates.
+        """
+        # Extract root voxel hash and relative position index hash
+        root_voxel_hash, relative_position_index_hash = self.get_root_voxel_hash_and_relative_position_index_hash(combined_hashes)
+
+        # Convert root voxel hash to root voxel index
+        root_voxel_index = self.get_hash_as_voxel_index(root_voxel_hash)
+
+        root_voxel_center = root_voxel_index * self.max_voxel_length + self.max_voxel_length / 2
+
+        # Compute relative translation based on relative position index hash
+        relative_translation = self.get_relative_position_translation(relative_position_index_hash)
+
+        # Compute final voxel center by adding relative translation to root center
+        voxel_center = root_voxel_center + relative_translation
+
+        return voxel_center
+
+
 
     def get_relative_position_index_hash(
         self, query_level: torch.Tensor, query_translation: torch.Tensor
@@ -816,6 +896,47 @@ class GaussianModel:
             torch.div(relative_index_position_hash, divisor, rounding_mode="trunc") % 10
         )  # Shape: (N,)
         return relative_index
+    
+    def generate_children_relative_position_index(
+        self,
+        relative_index_position_hash: torch.Tensor,
+        nearest_voxel_level: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Given a batch of parents' relative position index hashes and their corresponding voxel levels, generate the
+        8 child hashes for each parent. Children are formed by setting the digit at
+        (nearest_voxel_level) to each value 1..8, leaving higher-level digits intact
+        and the rest as zeros.
+
+        Returns:
+            torch.Tensor: Shape (N,8). For each parent, 8 child hashes are generated
+                        corresponding to the next level with child index 1..8.
+        """
+
+        device = relative_index_position_hash.device
+
+        # Powers of 10 for levels 1..9, aligned so index=0 => level=1 => 10^8
+        powers_of_ten = torch.tensor(
+            [10**8, 10**7, 10**6, 10**5, 10**4, 10**3, 10**2, 10**1, 10**0],
+            device=device, dtype=torch.long
+        )  # shape: (9,)
+
+        child_divisor = powers_of_ten[nearest_voxel_level]  # shape: (N,)
+
+        # To ensure we wipe out any digits below 'child_level' in parent_hash:
+        #   base = parent_hash - (parent_hash % child_divisor)
+        # This sets all lower-level digits to 0, preserving only the higher-level digits.
+        base = relative_index_position_hash - (relative_index_position_hash % child_divisor)
+
+        # We'll add each child digit (1..8) at that next level position
+        # Make an array [1,2,...,8], shape (8,):
+        child_digits = torch.arange(1, 9, device=device, dtype=torch.long)
+
+        # For each parent in base (shape (N,)), compute 8 children => shape (N,8)
+        # children = base[:,None] + child_digits[None,:]* child_divisor[:,None]
+        children_hash = base.unsqueeze(1) + child_digits.unsqueeze(0) * child_divisor.unsqueeze(1)
+
+        return children_hash
 
     def get_parent_relative_index_hash(
         self, relative_index_position_hash: torch.Tensor, parent_level: torch.Tensor
@@ -877,6 +998,29 @@ class GaussianModel:
         adjusted_voxel_index = voxel_index + 2**9
         hash_values = (adjusted_voxel_index * base).sum(dim=-1)
         return hash_values
+    
+    def get_hash_as_voxel_index(self, voxel_hash):
+        """
+        Converts a voxel hash back to its corresponding voxel index in a GPU-efficient way.
+
+        Args:
+            voxel_hash (torch.Tensor): A tensor of shape (N,) containing voxel hashes.
+
+        Returns:
+            torch.Tensor: A tensor of shape (N, 3) containing the voxel indices.
+        """
+        # Define the base values for decoding (same as in get_voxel_index_as_hash)
+        base = torch.tensor([2**20, 2**10, 1], device=voxel_hash.device, dtype=torch.long)
+
+        # Compute voxel indices efficiently using broadcasting
+        voxel_index = torch.div(voxel_hash.unsqueeze(-1), base, rounding_mode='trunc')  # Shape: (N, 3)
+        voxel_index = voxel_index % torch.tensor([2**10, 2**10, 2**10], device=voxel_hash.device, dtype=torch.long)
+
+        # Reverse the offset applied in get_voxel_index_as_hash
+        voxel_index -= 2**9
+
+        return voxel_index
+
 
     def get_combined_hash(self, root_voxel_hashes, relative_position_index_hash):
         return root_voxel_hashes * 10**9 + relative_position_index_hash
@@ -1011,60 +1155,44 @@ class GaussianModel:
 
         return array
     
-    def create_unsorted_voxel_gaussian_array(self,
-        new_xyz,
-        new_features_dc,
-        new_features_rest,
-        new_opacities,
-        new_scaling,
-        new_rotation):
+    def create_unsorted_voxel_gaussian_array_children_only(self, selected_pts_mask):
+        num_parents = selected_pts_mask.sum()
+        num_children_per_parent = 8
+        num_gaussians = num_parents * num_children_per_parent
+
         array = VoxelGaussianArray()
-        array.nearest_voxel_levels = self.get_nearest_voxel_level(2 * new_scaling)
 
-        # scales are loged
-        array.voxel_based_scales = torch.tensor(
-            [
-                self.get_voxel_sphere_radius(level)
-                for level in array.nearest_voxel_levels
-            ]
-        ).cuda()
-        array.voxel_based_scales = torch.log(array.voxel_based_scales)[..., None]
+        # Select parent attributes
+        parent_nearest_voxel_levels = self.voxel_gaussian_array.nearest_voxel_levels[selected_pts_mask]
+        parent_relative_position_index_hash = self.voxel_gaussian_array.relative_position_index_hash[selected_pts_mask]
+        parent_root_voxel_hash = self.voxel_gaussian_array.root_voxel_hash[selected_pts_mask]
+        parent_combined_hash = self.voxel_gaussian_array.combined_hash[selected_pts_mask]
+        parent_voxel_scales = self.get_scaling[selected_pts_mask]
 
-        array.voxel_based_translations = self.get_nearest_voxel_center(
-            array.nearest_voxel_levels, new_xyz
-        )
+        # Expand attributes for children (repeat each parent’s attribute 8 times)
+        array.nearest_voxel_levels = parent_nearest_voxel_levels.repeat_interleave(num_children_per_parent) + 1
+        array.voxel_based_scales = (parent_voxel_scales / 2).repeat_interleave(num_children_per_parent)
+        array.root_voxel_hash = parent_root_voxel_hash.repeat_interleave(num_children_per_parent)
+        array.color = self._features_dc[selected_pts_mask].repeat_interleave(num_children_per_parent, dim=0)
+        array.parent_hashes = parent_combined_hash.repeat_interleave(num_children_per_parent)
 
-        array.relative_position_index_hash = self.get_relative_position_index_hash(
-            array.nearest_voxel_levels, new_xyz
-        )
-        array.root_voxel_hash = self.get_voxel_index_as_hash(
-            self.get_root_voxel_index(new_xyz)
-        )
+        # Generate children relative position index hashes and flatten them
+        children_relative_position_index_hash = self.generate_children_relative_position_index(
+            parent_relative_position_index_hash, parent_nearest_voxel_levels
+        ).view(-1)  # Flatten to (num_gaussians,)
 
-        array.combined_hash = self.get_combined_hash(
-            array.root_voxel_hash, array.relative_position_index_hash
-        )
+        array.relative_position_index_hash = children_relative_position_index_hash
+        array.combined_hash = self.get_combined_hash(array.root_voxel_hash, array.relative_position_index_hash)
 
-        assert (
-            array.root_voxel_hash.shape
-            == array.nearest_voxel_levels.shape
-            == array.relative_position_index_hash.shape
-        ), f"Shapes mismatch: root_voxel_hash {array.root_voxel_hash.shape}, nearest_voxel_levels {array.nearest_voxel_levels.shape}, relative_position_index {array.relative_position_index.shape}"
+        # Initialize children hashes to -1
+        array.children_hashes = torch.full((num_gaussians, 8), -1, dtype=torch.long, device="cuda")
 
-        num_gaussians = array.combined_hash.size(0)
+        # Initialize LoD attributes
+        array.lod_pixel = torch.zeros((num_gaussians,), dtype=torch.float32, device="cuda")
+        array.lod_visible = torch.zeros((num_gaussians,), dtype=torch.bool, device="cuda")
 
-        # TODO(yu): double check if clone works here.
-        array.color = new_features_dc.clone()
-        array.parent_hashes = torch.full(
-            (num_gaussians,), -1, dtype=torch.long, device="cuda"
-        )
-
-        array.children_hashes = torch.full(
-            (num_gaussians, 8), -1, dtype=torch.long, device="cuda"
-        )
-
-        array.lod_pixel = torch.full((num_gaussians,), 0, dtype=torch.float32, device="cuda")
-        array.lod_visible = torch.full((num_gaussians,), False, dtype=torch.bool, device="cuda")
+        # Compute voxel-based translations
+        array.voxel_based_translations = self.get_voxel_center(array.combined_hash)
 
         return array
 
@@ -2253,18 +2381,88 @@ class GaussianModel:
 
             return optimizable_tensors       
 
+    # def densification_postfix(
+    #     self,
+    #     new_xyz,
+    #     new_features_dc,
+    #     new_features_rest,
+    #     new_opacities,
+    #     new_scaling,
+    #     new_rotation,
+    # ):
+    #     """
+    #     将新生成的3D高斯分布的属性添加到模型的参数中。
+    #     """
+
+    #     d = {
+    #         "xyz": new_xyz,
+    #         "f_dc": new_features_dc,
+    #         "f_rest": new_features_rest,
+    #         "opacity": new_opacities,
+    #         "scaling": new_scaling,
+    #         "rotation": new_rotation,
+    #     }
+
+    #     # TODO(yu): not sure if we should reset all tensors' xyz and scaling?
+    #     # 将字典中的张量连接（concatenate）成可优化的张量。这个方法的具体实现可能是将字典中的每个张量进行堆叠，以便于在优化器中进行处理。
+    #     new_voxel_array = self.create_unsorted_voxel_gaussian_array_clone(new_xyz, new_features_dc,         new_features_rest,new_opacities,new_scaling,new_rotation)
+    #     self.voxel_gaussian_array = cat_gaussian_array(self.voxel_gaussian_array, new_voxel_array)
+
+    #     optimizable_tensors = self.cat_tensors_to_optimizer(d)
+    #     self._xyz = optimizable_tensors["xyz"]
+    #     self._features_dc = optimizable_tensors["f_dc"]
+    #     self._features_rest = optimizable_tensors["f_rest"]
+    #     self._opacity = optimizable_tensors["opacity"]
+    #     self._scaling = optimizable_tensors["scaling"]
+    #     self._rotation = optimizable_tensors["rotation"]
+
+    #     self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+    #     self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+    #     self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+
+    #     # TODO(yu): should be correct?
+    #     self.voxel_gaussian_array.assert_is_valid()
+    #     sorted_combined_hash, sorted_order = torch.sort(self.voxel_gaussian_array.combined_hash)
+    #     self.voxel_gaussian_array = get_gaussian_array(self.voxel_gaussian_array, sorted_order)
+
+
+    #     sorted_optimizable_tensors = self.sort_tensors_in_optimizer(sorted_order)
+    #     self._xyz = sorted_optimizable_tensors["xyz"]
+    #     self._features_dc = sorted_optimizable_tensors["f_dc"]
+    #     self._features_rest = sorted_optimizable_tensors["f_rest"]
+    #     self._opacity = sorted_optimizable_tensors["opacity"]
+    #     self._scaling = sorted_optimizable_tensors["scaling"]
+    #     self._rotation = sorted_optimizable_tensors["rotation"]
+
+    #     self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+    #     self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+    #     self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+
     def densification_postfix(
         self,
-        new_xyz,
-        new_features_dc,
-        new_features_rest,
-        new_opacities,
-        new_scaling,
-        new_rotation,
+        selected_pts_mask
     ):
         """
-        将新生成的3D高斯分布的属性添加到模型的参数中。
+        Handles the post-processing of newly created 3D Gaussian distributions.
+        This function updates the voxel_gaussian_array and the optimizable tensors in the model.
         """
+
+        num_children_per_parent = 8  # Each parent spawns 8 children
+
+        new_xyz = self._xyz[selected_pts_mask].repeat_interleave(num_children_per_parent, dim=0)
+        new_features_dc = self._features_dc[selected_pts_mask].repeat_interleave(num_children_per_parent, dim=0)
+        new_features_rest = self._features_rest[selected_pts_mask].repeat_interleave(num_children_per_parent, dim=0)
+        new_opacities = self._opacity[selected_pts_mask].repeat_interleave(num_children_per_parent, dim=0)
+        new_scaling = self._scaling[selected_pts_mask].repeat_interleave(num_children_per_parent, dim=0)
+        new_rotation = self._rotation[selected_pts_mask].repeat_interleave(num_children_per_parent, dim=0)
+
+        # **Step 2: Generate the new voxel array**
+        new_voxel_array = self.create_unsorted_voxel_gaussian_array_children_only(selected_pts_mask)
+
+        new_xyz = new_voxel_array.voxel_based_translations  # Replace translation with voxel-based translations
+        new_scaling = new_voxel_array.voxel_based_scales  # Replace scaling with voxel-based scales
+
+        self.voxel_gaussian_array = cat_gaussian_array(self.voxel_gaussian_array, new_voxel_array)
 
         d = {
             "xyz": new_xyz,
@@ -2274,12 +2472,7 @@ class GaussianModel:
             "scaling": new_scaling,
             "rotation": new_rotation,
         }
-
-        # TODO(yu): not sure if we should reset all tensors' xyz and scaling?
-        # 将字典中的张量连接（concatenate）成可优化的张量。这个方法的具体实现可能是将字典中的每个张量进行堆叠，以便于在优化器中进行处理。
-        new_voxel_array = self.create_unsorted_voxel_gaussian_array(new_xyz, new_features_dc,         new_features_rest,new_opacities,new_scaling,new_rotation)
-        self.voxel_gaussian_array = cat_gaussian_array(self.voxel_gaussian_array, new_voxel_array)
-
+        
         optimizable_tensors = self.cat_tensors_to_optimizer(d)
         self._xyz = optimizable_tensors["xyz"]
         self._features_dc = optimizable_tensors["f_dc"]
@@ -2400,23 +2593,26 @@ class GaussianModel:
             torch.max(self.get_scaling, dim=1).values
             <= self.percent_dense * scene_extent,
         )
+        logging.debug(f"selected_pts_mask true, {selected_pts_mask.sum()}")
+        selected_pts_mask = torch.logical_and(selected_pts_mask, self.voxel_gaussian_array.lod_visible)
+        logging.debug(f"selected_pts_mask true, {selected_pts_mask.sum()}")
 
-        # 提取这些点的属性
-        new_xyz = self._xyz[selected_pts_mask]
-        new_features_dc = self._features_dc[selected_pts_mask]
-        new_features_rest = self._features_rest[selected_pts_mask]
-        new_opacities = self._opacity[selected_pts_mask]
-        new_scaling = self._scaling[selected_pts_mask]
-        new_rotation = self._rotation[selected_pts_mask]
+        # Should not have children yet. Could have children and expected children's pixel is large enough
+        has_no_children_mask = ~self.has_children_per_gaussian()
+        could_has_children_mask = self.voxel_gaussian_array.nearest_voxel_levels < self.max_voxel_level
+        children_lod_pixel_visible_mask = self.voxel_gaussian_array.lod_pixel / 2 > self.voxel_gaussian_array.target_lod_pixel
+        selected_pts_mask = torch.logical_and(selected_pts_mask, ~has_no_children_mask)
+        logging.debug(f"selected_pts_mask true, {selected_pts_mask.sum()}")
+        selected_pts_mask = torch.logical_and(selected_pts_mask, could_has_children_mask)
+        logging.debug(f"selected_pts_mask true, {selected_pts_mask.sum()}")
+        selected_pts_mask = torch.logical_and(selected_pts_mask, children_lod_pixel_visible_mask)
+        logging.debug(f"selected_pts_mask true, {selected_pts_mask.sum()}")
+
+
 
         # 将克隆得到的新高斯分布的属性添加到模型中
         self.densification_postfix(
-            new_xyz,
-            new_features_dc,
-            new_features_rest,
-            new_opacities,
-            new_scaling,
-            new_rotation,
+            selected_pts_mask
         )
 
     def voxelize_translation_and_scaling(self):
