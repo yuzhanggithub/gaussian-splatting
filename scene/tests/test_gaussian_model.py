@@ -593,26 +593,28 @@ def test_get_hash_as_voxel_index_batch():
     )
 
 # All existing
-# def test_build_parent_child_relationships_batch_1():
-#     raw_translations = torch.tensor([
-#         [1.0, 1.0, 1.0],
-#         [1.5, 1.5, 1.5],
-#         [0.5, 0.5, 0.5],
-#         [0.25, 0.25, 0.25],
-#         [0.75, 0.75, 0.75],
-#     ], dtype=torch.float32, device='cuda')
+def test_build_parent_child_relationships_batch_1():
+    raw_translations = torch.tensor([
+        [1.0, 1.0, 1.0],
+        [1.5, 1.5, 1.5],
+        [0.5, 0.5, 0.5],
+        [0.25, 0.25, 0.25],
+        [0.75, 0.75, 0.75],
+    ], dtype=torch.float32, device='cuda')
 
-#     raw_lengths = torch.tensor([
-#         2, 1, 1, 0.5, 0.5
-#     ], dtype=torch.float32, device='cuda')
+    raw_lengths = torch.tensor([
+        2, 1, 1, 0.5, 0.5
+    ], dtype=torch.float32, device='cuda')
 
-#     gaussians = GaussianModel(sh_degree=3, input_max_voxel_length=2, input_max_voxel_level=3)
+    gaussians = GaussianModel(sh_degree=3, input_max_voxel_length=2, input_max_voxel_level=3)
 
-#     gaussian_array = gaussians.create_unsorted_voxel_gaussian_array(raw_lengths, raw_translations)
+    gaussian_array = gaussians.create_unsorted_voxel_gaussian_array(raw_lengths, raw_translations)
 
-#     gaussian_array = gaussians.sort_gaussians(gaussian_array)
+    gaussian_array = gaussians.sort_gaussians(gaussian_array)
+    
+    gaussians.voxel_gaussian_array = gaussian_array
 
-#     gaussians.build_parent_child_relationships(gaussian_array)
+    gaussians.build_parent_child_relationships()
 
 # def test_build_parent_child_relationships_batch_2():
 #     logging.debug(
@@ -637,8 +639,10 @@ def test_get_hash_as_voxel_index_batch():
 #     gaussian_array = gaussians.create_unsorted_voxel_gaussian_array(raw_lengths, raw_translations)
 
 #     gaussian_array = gaussians.sort_gaussians(gaussian_array)
+    
+#     gaussians.voxel_gaussian_array = gaussian_array
 
-#     gaussians.build_parent_child_relationships(gaussian_array)
+#     gaussians.build_parent_child_relationships()
 
 # def test_remove_gaussians_and_descendants_1():
 #     logging.debug(
@@ -666,8 +670,10 @@ def test_get_hash_as_voxel_index_batch():
 #     gaussian_array = gaussians.create_unsorted_voxel_gaussian_array(raw_lengths, raw_translations)
 
 #     gaussian_array = gaussians.sort_gaussians(gaussian_array)
+    
+#     gaussians.voxel_gaussian_array = gaussian_array
 
-#     gaussian_array = gaussians.build_parent_child_relationships(gaussian_array)
+#     gaussians.build_parent_child_relationships(gaussian_array)
 
 #     logging.debug(f"------ before remove_gaussians_and_descendants: ")
 
