@@ -1394,7 +1394,7 @@ class GaussianModel:
         }
         return tensor_dict
     
-    def cat_voxel_gaussian_array_and_tensors(self, new_voxel_gaussian_array : VoxelGaussianArray, new_tensor_dict)
+    def cat_voxel_gaussian_array_and_tensors(self, new_voxel_gaussian_array : VoxelGaussianArray, new_tensor_dict):
         """
         Cat the new voxel gaussian array and its related rentors in the optimizer at the same time.
         """
