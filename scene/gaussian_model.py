@@ -1599,7 +1599,7 @@ class GaussianModel:
 
         return averaged_gaussians
 
-    def remove_gaussians_and_descendants(
+    def get_mask_for_gaussians_descendants(
         self, gaussians: VoxelGaussianArray, indices_to_remove: torch.Tensor
     ) -> VoxelGaussianArray:
         """
@@ -1688,8 +1688,7 @@ class GaussianModel:
         )
         remove_mask[all_combined_indices_to_remove] = True
 
-        # Return the Gaussians that are not in the remove list
-        return get_gaussian_array(gaussians, ~remove_mask)
+        return remove_mask
 
     def build_parent_child_relationships(self):
         """
@@ -2439,6 +2438,8 @@ class GaussianModel:
         """
         # 生成有效点的掩码并更新优化器中的参数
         valid_points_mask = ~mask
+        self.voxel_gaussian_array = get_gaussian_array(self.voxel_gaussian_array, valid_points_mask)
+
         optimizable_tensors = self._prune_optimizer(valid_points_mask)
 
         # 更新各参数
@@ -2881,7 +2882,7 @@ class GaussianModel:
 
         # 根据梯度和尺寸阈值进行克隆或分割操作
         self.densify_and_clone(grads, max_grad, extent)
-        return sys.exit("debug return here")
+        
         self.densify_and_split(grads, max_grad, extent)
 
         # 根据梯度和尺寸阈值进行克隆或分割操作
@@ -2911,18 +2912,23 @@ class GaussianModel:
 
         occurrences = torch.bincount(inverse_indices)
 
+        # We shold not see duplicate voxel any more?
         duplicate_voxel_mask = occurrences[inverse_indices] > 1
+        logging.debug(f"duplicate_voxel_mask.true: {duplicate_voxel_mask.sum()}")
 
         prune_mask = torch.logical_or(prune_mask, duplicate_voxel_mask)
+        prune_indices = indices_to_remove_mask.nonzero(as_tuple=False).squeeze()
 
-        if max_screen_size:
-            big_points_vs = self.max_radii2D > max_screen_size
-            # ???why 0.1 extent
-            big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
-            prune_mask = torch.logical_or(
-                torch.logical_or(prune_mask, big_points_vs), big_points_ws
-            )
-        self.prune_points(prune_mask)
+        prune_and_dependent_mask = self.get_mask_for_gaussians_descendants(prune_indices)
+
+        # if max_screen_size:
+        #     big_points_vs = self.max_radii2D > max_screen_size
+        #     # ???why 0.1 extent
+        #     big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
+        #     prune_mask = torch.logical_or(
+        #         torch.logical_or(prune_mask, big_points_vs), big_points_ws
+        #     )
+        self.prune_points(prune_and_dependent_mask)
 
         # self.voxelize_translation_and_scaling()
 

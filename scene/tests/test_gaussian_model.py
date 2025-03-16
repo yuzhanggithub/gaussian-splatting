@@ -644,9 +644,9 @@ def test_build_parent_child_relationships_batch_1():
 
 #     gaussians.build_parent_child_relationships()
 
-# def test_remove_gaussians_and_descendants_1():
+# def test_get_mask_for_gaussians_descendants_1():
 #     logging.debug(
-#                 f"remove_gaussians_and_descendants_1"
+#                 f"get_mask_for_gaussians_descendants_1"
 #             )
 #     raw_translations = torch.tensor([
 #         [1.0, 1.0, 1.0],
@@ -675,9 +675,10 @@ def test_build_parent_child_relationships_batch_1():
 
 #     gaussians.build_parent_child_relationships(gaussian_array)
 
-#     logging.debug(f"------ before remove_gaussians_and_descendants: ")
+#     logging.debug(f"------ before get_mask_for_gaussians_descendants: ")
 
-#     gaussian_array = gaussians.remove_gaussians_and_descendants(gaussian_array, indices_to_remove)
+#     remove_mask = gaussians.get_mask_for_gaussians_descendants(gaussian_array, indices_to_remove)
+#     gaussian_array = get_gaussian_array(gaussians, ~remove_mask)
 
-#     logging.debug(f"------ after remove_gaussians_and_descendants: ")
+#     logging.debug(f"------ after get_mask_for_gaussians_descendants: ")
 #     gaussian_array.print_hash()
