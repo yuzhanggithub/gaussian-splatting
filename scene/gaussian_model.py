@@ -749,7 +749,7 @@ class GaussianModel:
         relative_translation = (valid_offsets * scaling_factors).sum(
             dim=0
         )  # Shape: (N, 3)
-        logging.debug(f"relative_translation: {relative_translation}")
+        logging.debug(f"relative_translation.size, {relative_translation.size()}, {relative_translation}")
 
         return relative_translation
 
@@ -1690,7 +1690,7 @@ class GaussianModel:
 
         return remove_mask
 
-    def build_parent_child_relationships(self):
+    def build_parent_child_relationships(self, with_optimizer_tensor):
         """
         build the parent/children relationship. Note that new gaussians/tensors in optimizer will be created/sorted.
         """
@@ -1985,11 +1985,14 @@ class GaussianModel:
                     ),
                 )
 
-                new_parent_tensor_dict = self.create_new_tensor_dict_from_voxel_gaussian_array(new_parent_gaussians)
+                if not with_optimizer_tensor:
+                    self.voxel_gaussian_array = cat_gaussian_array(self.voxel_gaussian_array, new_parent_gaussians)
+                else:
+                    new_parent_tensor_dict = self.create_new_tensor_dict_from_voxel_gaussian_array(new_parent_gaussians)
+                    self.cat_voxel_gaussian_array_and_tensors(new_parent_gaussians, new_parent_tensor_dict)
 
-                # Step 13: Append new parents to self.voxel_gaussian_array
-                self.cat_voxel_gaussian_array_and_tensors(new_parent_gaussians, new_parent_tensor_dict)
 
+                
                 # Step 14: Assign children to new parents
                 # Find the indices of new parents in the updated self.voxel_gaussian_array
                 original_N = self.voxel_gaussian_array.combined_hash.size(0) - num_new_parents
@@ -2030,7 +2033,10 @@ class GaussianModel:
                 )
 
                 # Step 15: sort
-                self.sort_voxel_gaussian_array_and_tensors()
+                if not with_optimizer_tensor:
+                    self.voxel_gaussian_array = self.sort_gaussians(self.voxel_gaussian_array)
+                else:
+                    self.sort_voxel_gaussian_array_and_tensors()
 
                 logging.debug(f"------- Level {level} Processing Complete ---------")
                 self.voxel_gaussian_array.print_hash()
@@ -2039,44 +2045,10 @@ class GaussianModel:
         logging.debug("------- Final Sorted Gaussians ---------")
         self.voxel_gaussian_array.print_hash()
 
-    def create_from_pcd(
-        self, pcd: BasicPointCloud, cam_infos: int, spatial_lr_scale: float
-    ):
+    def init_optimizable_tensor_given_voxel_gaussian_array(self):
         """
-        从点云数据初始化模型参数。
-
-        :param pcd: 点云数据，包含点的位置和颜色。
-        :param spatial_lr_scale: 空间学习率缩放因子，影响位置参数的学习率。
-        """
-        print("Start create from pcd")
-
-        self.spatial_lr_scale = spatial_lr_scale
-        # 将点云的位置和颜色数据从numpy数组转换为PyTorch张量，并传送到CUDA设备上
-        fused_translation = torch.tensor(np.asarray(pcd.points)).float().cuda()
-        fused_color = RGB2SH(torch.tensor(np.asarray(pcd.colors)).float().cuda())
-
-        # distCUDA2 is in sample knn
-        # 计算点云中每个点到其最近的k个点的平均距离的平方，用于确定高斯的尺度参数
-        dist2 = torch.clamp_min(
-            distCUDA2(torch.from_numpy(np.asarray(pcd.points)).float().cuda()),
-            0.0000001,
-        )
-
-        # Set the voxel based scales
-        dist = torch.sqrt(dist2)
-        self.voxel_gaussian_array = self.create_unsorted_voxel_gaussian_array(
-            2 * dist, fused_translation
-        )
-        self.voxel_gaussian_array.color = fused_color
-
-        self.voxel_gaussian_array.assert_is_valid()
-
-        self.voxel_gaussian_array = self.sort_and_deduplicate_voxels(
-            self.voxel_gaussian_array
-        )
-
-        self.voxel_gaussian_array.assert_is_valid()
-
+        Init the xyz, etc based on the voxel_gaussian_array
+        """ 
         num_of_gaussians = self.voxel_gaussian_array.voxel_based_translations.shape[0]
         print("Number of points at initialisation : ", num_of_gaussians)
 
@@ -2124,6 +2096,47 @@ class GaussianModel:
         self._rotation = rots.clone().detach()
         self._opacity = nn.Parameter(opacities.requires_grad_(True))
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+
+
+    def create_from_pcd(
+        self, pcd: BasicPointCloud, cam_infos: int, spatial_lr_scale: float
+    ):
+        """
+        从点云数据初始化模型参数。
+
+        :param pcd: 点云数据，包含点的位置和颜色。
+        :param spatial_lr_scale: 空间学习率缩放因子，影响位置参数的学习率。
+        """
+        print("Start create from pcd")
+
+        self.spatial_lr_scale = spatial_lr_scale
+        # 将点云的位置和颜色数据从numpy数组转换为PyTorch张量，并传送到CUDA设备上
+        fused_translation = torch.tensor(np.asarray(pcd.points)).float().cuda()
+        fused_color = RGB2SH(torch.tensor(np.asarray(pcd.colors)).float().cuda())
+
+        # distCUDA2 is in sample knn
+        # 计算点云中每个点到其最近的k个点的平均距离的平方，用于确定高斯的尺度参数
+        dist2 = torch.clamp_min(
+            distCUDA2(torch.from_numpy(np.asarray(pcd.points)).float().cuda()),
+            0.0000001,
+        )
+
+        # Set the voxel based scales
+        dist = torch.sqrt(dist2)
+        self.voxel_gaussian_array = self.create_unsorted_voxel_gaussian_array(
+            2 * dist, fused_translation
+        )
+        self.voxel_gaussian_array.color = fused_color
+
+        self.voxel_gaussian_array.assert_is_valid()
+
+        self.voxel_gaussian_array = self.sort_and_deduplicate_voxels(
+            self.voxel_gaussian_array
+        )
+
+        self.voxel_gaussian_array.assert_is_valid()
+
+        self.init_optimizable_tensor_given_voxel_gaussian_array()
         self.exposure_mapping = {
             cam_info.image_name: idx for idx, cam_info in enumerate(cam_infos)
         }
@@ -2131,7 +2144,7 @@ class GaussianModel:
         exposure = torch.eye(3, 4, device="cuda")[None].repeat(len(cam_infos), 1, 1)
         self._exposure = nn.Parameter(exposure.requires_grad_(True))
 
-        self.build_parent_child_relationships()
+        self.build_parent_child_relationships(with_optimizer_tensor=False)
 
         logging.debug(f"self._xyz, {self._xyz.size()}: {self._xyz}")
         logging.debug(f"self._scaling, {self._scaling.size()}: {self._scaling}")
@@ -2751,7 +2764,7 @@ class GaussianModel:
 
 
         # TODO(yu zhang): seems like just call build_parent_child_relationships is good?
-        self.build_parent_child_relationships()
+        self.build_parent_child_relationships(with_optimizer_tensor=True)
 
 
 
