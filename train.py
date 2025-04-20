@@ -98,6 +98,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             viewpoint_stack = scene.getTrainCameras().copy()
             viewpoint_indices = list(range(len(viewpoint_stack)))
         rand_idx = randint(0, len(viewpoint_indices) - 1)
+        logging.debug(f"rand_idx, {rand_idx}")
         viewpoint_cam = viewpoint_stack.pop(rand_idx)
         vind = viewpoint_indices.pop(rand_idx)
 
@@ -114,6 +115,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp)
         image, lod_viewspace_point_tensor, lod_visibility_filter, lod_radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
         logging.debug(f"lod_visibility_filter, {lod_visibility_filter.size()}")
+        gaussians.get_duplicate_voxel_mask()
 
         # 计算渲染图像与真实图像之间的损失
         # Loss

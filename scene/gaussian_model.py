@@ -31,14 +31,83 @@ import math
 from dataclasses import dataclass
 from typing import Optional
 
-PRINT_TENSOR_VALUES=False
+PRINT_TENSOR_VALUES = False
 
-def tensor_debug_print(name, tensor):
+
+def get_unique_indices_jit_safe(input_tensor: torch.Tensor) -> torch.Tensor:
+    sorted_vals, sorted_idx = torch.sort(input_tensor)
+    diff = sorted_vals[1:] != sorted_vals[:-1]
+    mask = torch.cat([torch.tensor([True], device=diff.device), diff])
+    return sorted_idx[mask]
+
+def tensor_debug_print(name, tensor, print_tensor=False):
     """Logs the size of the tensor, and optionally its values."""
-    if PRINT_TENSOR_VALUES:
+    if PRINT_TENSOR_VALUES or print_tensor:
         logging.debug(f"{name} size: {tensor.size()}, values: {tensor}")
     else:
         logging.debug(f"{name} size: {tensor.size()}")
+
+
+def tensor_distribution_debug_print(
+    name,
+    tensor,
+    percentiles=(0, 25, 50, 75, 100),
+    per_dim=True,
+):
+    """
+    Logs statistical distribution info of a tensor.
+
+    Args:
+        name (str): Name of the tensor for logging.
+        tensor (torch.Tensor): The tensor to analyze.
+        percentiles (tuple): Percentiles to print.
+        per_dim (bool): If True and tensor is 2D, logs stats for each dimension separately.
+    """
+    if not isinstance(tensor, torch.Tensor):
+        logging.debug(f"{name}: not a tensor.")
+        return
+
+    if tensor.numel() == 0:
+        logging.debug(f"{name} is empty.")
+        return
+
+    if per_dim and tensor.ndim == 2:
+        for i in range(tensor.shape[1]):
+            sub_tensor = tensor[:, i]
+            tensor_distribution_debug_print(
+                f"{name}[dim {i}]", sub_tensor, percentiles=percentiles, per_dim=False
+            )
+        return
+
+    stats = {
+        "min": tensor.min().item(),
+        "max": tensor.max().item(),
+    }
+
+    # Compute mean and std only for float/complex types
+    if tensor.is_floating_point() or torch.is_complex(tensor):
+        stats["mean"] = tensor.mean().item()
+        stats["std"] = tensor.std().item()
+    else:
+        stats["mean"] = "N/A"
+        stats["std"] = "N/A"
+
+    summary = (
+        f"{name} stats: shape={tuple(tensor.shape)}, "
+        f"min={stats['min']}, max={stats['max']}, "
+        f"mean={stats['mean']}, std={stats['std']}"
+    )
+
+    # Percentiles (convert to float just for this part)
+    if percentiles:
+        q = torch.quantile(
+            tensor.flatten().float(),
+            torch.tensor([p / 100 for p in percentiles], device=tensor.device),
+        )
+        summary += ", percentiles=" + str(["{:.4f}".format(x.item()) for x in q])
+
+    logging.debug(summary)
+
 
 def assert_sorted(tensor):
     assert torch.all(
@@ -232,31 +301,44 @@ class VoxelGaussianArray:
         tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
         campos = viewpoint_camera.camera_center
         unit_pixel = min(image_height / tanfovy, image_width / tanfovx)
+        # logging.debug(f"unit_pixel{unit_pixel}")
+
+        # logging.debug(f"campos{campos}")
+        # tensor_debug_print(
+        #     "voxel_based_translations", self.voxel_based_translations, True
+        # )
 
         abs_dis_voxel_cam = torch.norm(self.voxel_based_translations - campos, dim=1)
-        tensor_debug_print("abs_dis_voxel_cam", abs_dis_voxel_cam)
+
         scales = self.voxel_based_scales.squeeze(1)
-        tensor_debug_print("scales", scales)
-        abs_dis_voxel_cam = torch.min(abs_dis_voxel_cam, scales / 2)
+        # tensor_debug_print("self.voxel_based_scales", self.voxel_based_scales, True)
+        # tensor_debug_print("scales", scales, True)
+        abs_dis_voxel_cam = torch.max(abs_dis_voxel_cam, scales / 2)
+        # tensor_debug_print("abs_dis_voxel_cam", abs_dis_voxel_cam, True)
+
         voxel_tanfov = scales / abs_dis_voxel_cam * 2
         self.lod_pixel = voxel_tanfov * unit_pixel
 
+        # tensor_debug_print("self.lod_pixel", self.lod_pixel, True)
+
+        tensor_distribution_debug_print("self.lod_pixel", self.lod_pixel, per_dim=True)
+
     def update_lod_visible(self, max_voxel_level):
-        logging.debug("----- update_lod_visible ----------")
+        # logging.debug("----- update_lod_visible ----------")
         # Update per-voxel LOD pixel value
         self.update_lod_pixel(self.viewpoint_camera)
 
         # Boolean masks (all tensors on GPU)
         has_children_mask = self.has_children_per_gaussian()  # Shape: (N,) bool
-        tensor_debug_print("has_children_mask", has_children_mask)
+        # tensor_debug_print("has_children_mask", has_children_mask)
 
         self_lod_pixel_mask = self.lod_pixel > self.target_lod_pixel  # Shape: (N,) bool
-        tensor_debug_print("self_lod_pixel_mask", self_lod_pixel_mask)
+        # tensor_debug_print("self_lod_pixel_mask", self_lod_pixel_mask)
 
         child_lod_pixel_mask = (
             self.lod_pixel / 2
         ) > self.target_lod_pixel  # Shape: (N,) bool
-        tensor_debug_print("child_lod_pixel_mask", child_lod_pixel_mask)
+        # tensor_debug_print("child_lod_pixel_mask", child_lod_pixel_mask)
 
         # Initialize lod_visible as all False, shape (N,)
         N = self.voxel_based_scales.size(0)
@@ -266,7 +348,7 @@ class VoxelGaussianArray:
 
         # Start with voxels at level 0 visible
         cur_visible_mask = (self.nearest_voxel_levels == 0) & self_lod_pixel_mask
-        tensor_debug_print("cur_visible_mask", cur_visible_mask)
+        # tensor_debug_print("cur_visible_mask", cur_visible_mask)
 
         # Iterate from level 0 up to max_voxel_level (or while there are children)
         for level in range(0, max_voxel_level + 1):
@@ -314,10 +396,11 @@ class VoxelGaussianArray:
             cur_visible_mask = torch.zeros_like(cur_visible_mask, dtype=torch.bool)
             cur_visible_mask[valid_visible_children_order] = True
 
-
         logging.debug(f"self.lod_visible true, {self.lod_visible.sum().item()}")
 
-        logging.debug(f"----- update_lod_visible complete ----------")
+
+
+        # logging.debug(f"----- update_lod_visible complete ----------")
 
 
 def get_gaussian_array(gaussians: VoxelGaussianArray, sorted_order):
@@ -893,6 +976,61 @@ class GaussianModel:
         relative_index_hash = weighted_relative_index.sum(dim=0)  # Shape: (N,)
 
         return relative_index_hash
+    
+    def get_duplicate_voxel_mask(self):
+        _, combined_hash_inverse_indices = torch.unique(
+            self.voxel_gaussian_array.combined_hash, dim=0, return_inverse=True
+        )
+
+        combined_hash_occurrences = torch.bincount(combined_hash_inverse_indices)
+
+        # TODO(yu zhang): We shold not see duplicate voxel any more?
+        combined_hash_duplicate_voxel_mask = combined_hash_occurrences[combined_hash_inverse_indices] > 1
+        logging.debug(f"combined_hash_duplicate_voxel_mask.true: {combined_hash_duplicate_voxel_mask.sum()}")
+
+
+
+        exp_scaling = torch.exp(self._scaling)
+        exp_scaling = exp_scaling.squeeze(1)
+
+        nearest_voxel_levels_with_clamp = self.get_nearest_voxel_level(
+            2 * exp_scaling, without_clamp=False
+        )
+        nearest_voxel_index = self.get_nearest_voxel_index(
+            nearest_voxel_levels_with_clamp, self._xyz
+        )
+
+        combined_voxel_data = torch.cat(
+            [nearest_voxel_levels_with_clamp.unsqueeze(1), nearest_voxel_index], dim=1
+        )
+
+        unique_voxels, inverse_indices = torch.unique(
+            combined_voxel_data, dim=0, return_inverse=True
+        )
+
+        occurrences = torch.bincount(inverse_indices)
+        duplicate_voxel_mask = occurrences[inverse_indices] > 1
+
+        logging.debug(f"duplicate_voxel_mask.true: {duplicate_voxel_mask.sum()}")
+        tensor_distribution_debug_print("occurrences", occurrences)
+
+        # Print up to 5 duplicate voxel groups by their combined_hash values
+        duplicate_voxel_ids = torch.nonzero(occurrences > 1, as_tuple=False).flatten()
+        num_examples = min(5, duplicate_voxel_ids.numel())
+
+        if num_examples > 0:
+            logging.debug("Showing up to 5 duplicate voxel groups (combined_hash values):")
+            for voxel_id in duplicate_voxel_ids[:num_examples]:
+                voxel_value = unique_voxels[voxel_id]
+                matching_indices = torch.nonzero(inverse_indices == voxel_id).squeeze()
+                if matching_indices.ndim == 0:
+                    matching_indices = matching_indices.unsqueeze(0)
+
+                matching_hashes = self.voxel_gaussian_array.combined_hash[matching_indices]
+                logging.debug(f"Voxel: {voxel_value.tolist()} -> combined_hashes: {matching_hashes.tolist()}")
+        else:
+            logging.debug("No duplicate voxel groups found.")
+        return duplicate_voxel_mask
 
     def get_relative_position_index_parent_level(
         self, relative_index_position_hash: torch.Tensor, parent_level: torch.Tensor
@@ -1173,17 +1311,22 @@ class GaussianModel:
         return counts
 
     def create_unsorted_voxel_gaussian_array(self, raw_lengths, raw_translations):
+        logging.debug("----------create_unsorted_voxel_gaussian_array start----------")
         array = VoxelGaussianArray()
         array.nearest_voxel_levels = self.get_nearest_voxel_level(raw_lengths)
 
         # scales are loged
-        array.voxel_based_scales = torch.tensor(
-            [
-                self.get_voxel_sphere_radius(level)
-                for level in array.nearest_voxel_levels
-            ]
-        ).cuda()
-        array.voxel_based_scales = torch.log(array.voxel_based_scales)[..., None]
+        array.voxel_based_scales = (
+            torch.tensor(
+                [
+                    self.get_voxel_sphere_radius(level)
+                    for level in array.nearest_voxel_levels
+                ]
+            )
+            .unsqueeze(1)
+            .cuda()
+        )
+        # tensor_debug_print("array.voxel_based_scales", array.voxel_based_scales, True)
 
         array.voxel_based_translations = self.get_nearest_voxel_center(
             array.nearest_voxel_levels, raw_translations
@@ -1258,9 +1401,9 @@ class GaussianModel:
         array.root_voxel_hash = parent_root_voxel_hash.repeat_interleave(
             num_children_per_parent
         )
-        array.color = self._features_dc[selected_pts_mask].repeat_interleave(
-            num_children_per_parent, dim=0
-        )
+        array.color = self.voxel_gaussian_array.color[
+            selected_pts_mask
+        ].repeat_interleave(num_children_per_parent, dim=0)
         array.parent_hashes = parent_combined_hash.repeat_interleave(
             num_children_per_parent
         )
@@ -1349,12 +1492,14 @@ class GaussianModel:
         _, sorted_order = torch.sort(gaussians.combined_hash)
         sorted_gaussians = get_gaussian_array(gaussians, sorted_order)
         return sorted_gaussians
-    
-    def create_new_tensor_dict_from_voxel_gaussian_array(self, new_voxel_gaussian_array: VoxelGaussianArray):
+
+    def create_new_tensor_dict_from_voxel_gaussian_array(
+        self, new_voxel_gaussian_array: VoxelGaussianArray
+    ):
         num_of_gaussians = new_voxel_gaussian_array.voxel_based_translations.size(0)
-        
+
         new_xyz = new_voxel_gaussian_array.voxel_based_translations
-        
+
         features = (
             torch.zeros(
                 (
@@ -1394,8 +1539,10 @@ class GaussianModel:
             "rotation": new_rotation,
         }
         return tensor_dict
-    
-    def cat_voxel_gaussian_array_and_tensors(self, new_voxel_gaussian_array : VoxelGaussianArray, new_tensor_dict):
+
+    def cat_voxel_gaussian_array_and_tensors(
+        self, new_voxel_gaussian_array: VoxelGaussianArray, new_tensor_dict
+    ):
         """
         Cat the new voxel gaussian array and its related rentors in the optimizer at the same time.
         """
@@ -1415,14 +1562,11 @@ class GaussianModel:
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
-
     def sort_voxel_gaussian_array_and_tensors(self):
         """
         Sort the voxel gaussian array and the related tensors in the optimizer at the same time.
         """
-        _, sorted_order = torch.sort(
-            self.voxel_gaussian_array.combined_hash
-        )
+        _, sorted_order = torch.sort(self.voxel_gaussian_array.combined_hash)
         self.voxel_gaussian_array = get_gaussian_array(
             self.voxel_gaussian_array, sorted_order
         )
@@ -1433,12 +1577,12 @@ class GaussianModel:
         self._features_rest = sorted_optimizable_tensors["f_rest"]
         self._opacity = sorted_optimizable_tensors["opacity"]
         self._scaling = sorted_optimizable_tensors["scaling"]
-        self._rotation = sorted_optimizable_tensors["rotation"]
+        # No rotation optimized.
+        # self._rotation = sorted_optimizable_tensors["rotation"]
 
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
-
 
     def sort_and_deduplicate_voxels(
         self, gaussians: VoxelGaussianArray
@@ -1639,7 +1783,7 @@ class GaussianModel:
         cur_relative_position_index = self.get_relative_position_index_parent_level(
             gaussians.relative_position_index_hash[valid_indices_to_remove],
             gaussians.nearest_voxel_levels[valid_indices_to_remove] - 1,
-        )
+        ) -1
         gaussians.children_hashes[cur_parent_indices, cur_relative_position_index] = -1
 
         # Initialize tensors to track all indices to remove
@@ -1654,13 +1798,17 @@ class GaussianModel:
             cur_children_hash_to_remove = gaussians.children_hashes[
                 cur_combined_indices_to_remove
             ]
-            tensor_debug_print("cur_children_hash_to_remove", cur_children_hash_to_remove)
+            tensor_debug_print(
+                "cur_children_hash_to_remove", cur_children_hash_to_remove
+            )
 
             # Flatten and filter out invalid (-1) hashes
             cur_children_hash_to_remove = cur_children_hash_to_remove[
                 cur_children_hash_to_remove != -1
             ]
-            tensor_debug_print("cur_children_hash_to_remove", cur_children_hash_to_remove)
+            tensor_debug_print(
+                "cur_children_hash_to_remove", cur_children_hash_to_remove
+            )
 
             # If no children to remove, break the loop
             if cur_children_hash_to_remove.size(0) == 0:
@@ -1695,6 +1843,7 @@ class GaussianModel:
         """
         build the parent/children relationship. Note that new gaussians/tensors in optimizer will be created/sorted.
         """
+
         logging.debug(f"range: {range(self.max_voxel_level, 0, -1)}")
         self.voxel_gaussian_array.print_hash()
         self.voxel_gaussian_array.assert_is_valid()
@@ -1718,7 +1867,9 @@ class GaussianModel:
                 self.voxel_gaussian_array.nearest_voxel_levels[children_indices] - 1
             )
             required_parent_relative_index_hash = self.get_parent_relative_index_hash(
-                self.voxel_gaussian_array.relative_position_index_hash[children_indices],
+                self.voxel_gaussian_array.relative_position_index_hash[
+                    children_indices
+                ],
                 required_parent_levels,
             )
             required_parent_combined_hash = self.get_combined_hash(
@@ -1726,8 +1877,13 @@ class GaussianModel:
                 required_parent_relative_index_hash,
             )
             assert_sorted(required_parent_combined_hash)
-            tensor_debug_print("required_parent_relative_index_hash", required_parent_relative_index_hash)
-            tensor_debug_print("required_parent_combined_hash", required_parent_combined_hash)
+            tensor_debug_print(
+                "required_parent_relative_index_hash",
+                required_parent_relative_index_hash,
+            )
+            tensor_debug_print(
+                "required_parent_combined_hash", required_parent_combined_hash
+            )
 
             # Step 3: Assignt the parent_hashes
             self.voxel_gaussian_array.parent_hashes[
@@ -1739,18 +1895,28 @@ class GaussianModel:
                 unique_required_parent_combined_hash,
                 children_to_unique_required_indices,
             ) = torch.unique(required_parent_combined_hash, return_inverse=True)
-            tensor_debug_print("children_to_unique_required_indices", children_to_unique_required_indices)
-            tensor_debug_print("unique_required_parent_combined_hash", unique_required_parent_combined_hash)
+            tensor_debug_print(
+                "children_to_unique_required_indices",
+                children_to_unique_required_indices,
+            )
+            tensor_debug_print(
+                "unique_required_parent_combined_hash",
+                unique_required_parent_combined_hash,
+            )
             assert_sorted(unique_required_parent_combined_hash)
 
             # Step 5: Identify existing parents at the required level (level - 1)
-            existing_parent_mask = self.voxel_gaussian_array.nearest_voxel_levels == (level - 1)
+            existing_parent_mask = self.voxel_gaussian_array.nearest_voxel_levels == (
+                level - 1
+            )
             existing_parent_combined_hash = self.voxel_gaussian_array.combined_hash[
                 existing_parent_mask
             ]
             assert_sorted(existing_parent_combined_hash)
             existing_parent_indices = existing_parent_mask.nonzero(as_tuple=True)[0]
-            tensor_debug_print("existing_parent_combined_hash", existing_parent_combined_hash)
+            tensor_debug_print(
+                "existing_parent_combined_hash", existing_parent_combined_hash
+            )
             tensor_debug_print("existing_parent_indices", existing_parent_indices)
 
             # Step 6: Check which required parents already exist
@@ -1768,7 +1934,10 @@ class GaussianModel:
                 == unique_required_parent_combined_hash
             )
 
-            tensor_debug_print("found_unique_required_in_existing_mask", found_unique_required_in_existing_mask)
+            tensor_debug_print(
+                "found_unique_required_in_existing_mask",
+                found_unique_required_in_existing_mask,
+            )
 
             # Find which children map to these existing parents
             children_with_existing_parents_mask = (
@@ -1784,8 +1953,12 @@ class GaussianModel:
             ]
             assert_sorted(children_with_existing_parents)
             assert_sorted(children_without_existing_parents)
-            tensor_debug_print("children_with_existing_parents", children_with_existing_parents)
-            tensor_debug_print("children_without_existing_parents", children_without_existing_parents)
+            tensor_debug_print(
+                "children_with_existing_parents", children_with_existing_parents
+            )
+            tensor_debug_print(
+                "children_without_existing_parents", children_without_existing_parents
+            )
 
             # Step 6: Assign existing parents to corresponding children
             if children_with_existing_parents_mask.any():
@@ -1837,7 +2010,9 @@ class GaussianModel:
                 self.voxel_gaussian_array.children_hashes[
                     found_parent_indices[children_to_unique_existing],
                     existing_rel_pos,
-                ] = self.voxel_gaussian_array.combined_hash[children_with_existing_parents]
+                ] = self.voxel_gaussian_array.combined_hash[
+                    children_with_existing_parents
+                ]
 
                 logging.debug(
                     f"Assigned {children_with_existing_parents.size(0)} children to existing parents."
@@ -1891,7 +2066,9 @@ class GaussianModel:
                 sum_colors.index_add_(
                     0,
                     children_to_unique_new_indices,
-                    self.voxel_gaussian_array.color[children_without_existing_parents].float(),
+                    self.voxel_gaussian_array.color[
+                        children_without_existing_parents
+                    ].float(),
                 )
 
                 # Compute averages
@@ -1959,16 +2136,32 @@ class GaussianModel:
                 )
 
                 if not with_optimizer_tensor:
-                    self.voxel_gaussian_array = cat_gaussian_array(self.voxel_gaussian_array, new_parent_gaussians)
+                    tensor_debug_print(
+                        "self.voxel_gaussian_array.voxel_based_scales",
+                        self.voxel_gaussian_array.voxel_based_scales,
+                    )
+                    tensor_debug_print(
+                        "new_parent_gaussians.voxel_based_scales",
+                        new_parent_gaussians.voxel_based_scales,
+                    )
+                    self.voxel_gaussian_array = cat_gaussian_array(
+                        self.voxel_gaussian_array, new_parent_gaussians
+                    )
                 else:
-                    new_parent_tensor_dict = self.create_new_tensor_dict_from_voxel_gaussian_array(new_parent_gaussians)
-                    self.cat_voxel_gaussian_array_and_tensors(new_parent_gaussians, new_parent_tensor_dict)
+                    new_parent_tensor_dict = (
+                        self.create_new_tensor_dict_from_voxel_gaussian_array(
+                            new_parent_gaussians
+                        )
+                    )
+                    self.cat_voxel_gaussian_array_and_tensors(
+                        new_parent_gaussians, new_parent_tensor_dict
+                    )
 
-
-                
                 # Step 14: Assign children to new parents
                 # Find the indices of new parents in the updated self.voxel_gaussian_array
-                original_N = self.voxel_gaussian_array.combined_hash.size(0) - num_new_parents
+                original_N = (
+                    self.voxel_gaussian_array.combined_hash.size(0) - num_new_parents
+                )
                 new_parent_indices = torch.arange(
                     original_N,
                     original_N + num_new_parents,
@@ -1997,7 +2190,9 @@ class GaussianModel:
                 # Assign children to their respective new parents
                 self.voxel_gaussian_array.children_hashes[
                     new_parent_indices[children_to_unique_new_indices], new_rel_pos
-                ] = self.voxel_gaussian_array.combined_hash[children_without_existing_parents]
+                ] = self.voxel_gaussian_array.combined_hash[
+                    children_without_existing_parents
+                ]
 
                 logging.debug(
                     f"Assigned {children_without_existing_parents.size(0)} children to new parents."
@@ -2005,12 +2200,19 @@ class GaussianModel:
 
                 # Step 15: sort
                 if not with_optimizer_tensor:
-                    self.voxel_gaussian_array = self.sort_gaussians(self.voxel_gaussian_array)
+                    self.voxel_gaussian_array = self.sort_gaussians(
+                        self.voxel_gaussian_array
+                    )
                 else:
                     self.sort_voxel_gaussian_array_and_tensors()
 
                 logging.debug(f"------- Level {level} Processing Complete ---------")
                 self.voxel_gaussian_array.print_hash()
+        
+        # TODO (yu zhang): debug
+        tensor_debug_print("self.voxel_gaussian_array.nearest_voxel_levels", self.voxel_gaussian_array.nearest_voxel_levels)
+        self.voxel_gaussian_array.voxel_based_scales = self.get_voxel_sphere_radius(self.voxel_gaussian_array.nearest_voxel_levels).unsqueeze(1)
+        self.voxel_gaussian_array.voxel_based_translations = self.get_voxel_center(self.voxel_gaussian_array.combined_hash)
 
         # Step 16: print
         logging.debug(f"------- Final Sorted Gaussians ---------")
@@ -2019,7 +2221,7 @@ class GaussianModel:
     def init_optimizable_tensor_given_voxel_gaussian_array(self):
         """
         Init the xyz, etc based on the voxel_gaussian_array
-        """ 
+        """
         num_of_gaussians = self.voxel_gaussian_array.voxel_based_translations.shape[0]
         logging.debug(f"Number of points at initialisation : {num_of_gaussians}")
 
@@ -2059,7 +2261,7 @@ class GaussianModel:
             features[:, :, 1:].transpose(1, 2).contiguous().requires_grad_(True)
         )
         self._scaling = nn.Parameter(
-            self.voxel_gaussian_array.voxel_based_scales.requires_grad_(True)
+            torch.log(self.voxel_gaussian_array.voxel_based_scales).requires_grad_(True)
         )
 
         # Disable roation to be learnable
@@ -2067,7 +2269,6 @@ class GaussianModel:
         self._rotation = rots.clone().detach()
         self._opacity = nn.Parameter(opacities.requires_grad_(True))
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
-
 
     def create_from_pcd(
         self, pcd: BasicPointCloud, cam_infos: int, spatial_lr_scale: float
@@ -2107,7 +2308,6 @@ class GaussianModel:
 
         self.voxel_gaussian_array.assert_is_valid()
 
-        self.init_optimizable_tensor_given_voxel_gaussian_array()
         self.exposure_mapping = {
             cam_info.image_name: idx for idx, cam_info in enumerate(cam_infos)
         }
@@ -2116,6 +2316,21 @@ class GaussianModel:
         self._exposure = nn.Parameter(exposure.requires_grad_(True))
 
         self.build_parent_child_relationships(with_optimizer_tensor=False)
+
+        self.init_optimizable_tensor_given_voxel_gaussian_array()
+
+
+        unique_voxels, inverse_indices = torch.unique(
+            self.voxel_gaussian_array.combined_hash, dim=0, return_inverse=True
+        )
+
+        occurrences = torch.bincount(inverse_indices)
+
+        # TODO(yu zhang): We shold not see duplicate voxel any more?
+        duplicate_voxel_mask = occurrences[inverse_indices] > 1
+        logging.debug(f"duplicate_combined_hash_voxel_mask.true: {duplicate_voxel_mask.sum()}")
+
+        self.get_duplicate_voxel_mask()
 
         tensor_debug_print("self._xyz", self._xyz)
         tensor_debug_print("self._scaling", self._scaling)
@@ -2422,7 +2637,9 @@ class GaussianModel:
         """
         # 生成有效点的掩码并更新优化器中的参数
         valid_points_mask = ~mask
-        self.voxel_gaussian_array = get_gaussian_array(self.voxel_gaussian_array, valid_points_mask)
+        self.voxel_gaussian_array = get_gaussian_array(
+            self.voxel_gaussian_array, valid_points_mask
+        )
 
         optimizable_tensors = self._prune_optimizer(valid_points_mask)
 
@@ -2482,20 +2699,14 @@ class GaussianModel:
         """
         Reorder all optimizer parameters and their state according to the given
         sorted_indices. Returns a dictionary of the updated parameter references,
-        keyed by group["name"] (same style as cat_tensors_to_optimizer).
+        keyed by group["name"].
 
-        We *assume* that each parameter group:
-        - Has exactly one parameter (group["params"][0]).
-        - Has a corresponding optimizer state containing "exp_avg" and "exp_avg_sq".
-        - The shapes match the parameter's shape on dimension 0.
-
-        If any assumption fails, we log a debug message and call sys.exit(1).
+        Supports both trainable parameters (with optimizer state) and frozen tensors.
         """
         with torch.no_grad():
             optimizable_tensors = {}
 
             for group in self.optimizer.param_groups:
-                # cat_tensors_to_optimizer also asserts there's exactly one param
                 if len(group["params"]) != 1:
                     logging.debug(
                         f"sort_tensors_in_optimizer: param group '{group.get('name')}' "
@@ -2505,8 +2716,8 @@ class GaussianModel:
 
                 param = group["params"][0]
                 group_name = group.get("name", "<unnamed>")
-
                 old_size = param.data.shape[0]
+
                 if old_size != sorted_indices.shape[0]:
                     logging.debug(
                         f"sort_tensors_in_optimizer: Parameter '{group_name}' size "
@@ -2515,40 +2726,38 @@ class GaussianModel:
                     )
                     sys.exit(1)
 
-                # Reorder parameter data
+                # Sort the param data
                 param.data = param.data[sorted_indices]
 
-                # We assume the optimizer state is present and has exp_avg, exp_avg_sq
+                # Check if there's optimizer state (i.e., param was trainable)
                 state = self.optimizer.state.get(param, None)
-                if state is None:
+
+                if state is not None:
+                    for buffer_name in ["exp_avg", "exp_avg_sq"]:
+                        if buffer_name not in state:
+                            logging.debug(
+                                f"sort_tensors_in_optimizer: Missing '{buffer_name}' in optimizer "
+                                f"state for group '{group_name}'."
+                            )
+                            sys.exit(1)
+
+                        if state[buffer_name].shape[0] != old_size:
+                            logging.debug(
+                                f"sort_tensors_in_optimizer: In group '{group_name}', the "
+                                f"optimizer state '{buffer_name}' has shape[0] = "
+                                f"{state[buffer_name].shape[0]}, but the param size is {old_size}."
+                            )
+                            sys.exit(1)
+
+                        # Reorder optimizer states
+                        state[buffer_name] = state[buffer_name][sorted_indices]
+
+                else:
                     logging.debug(
-                        f"sort_tensors_in_optimizer: No optimizer state found for param "
-                        f"in group '{group_name}'. An Adam-like state with exp_avg and "
-                        f"exp_avg_sq is expected."
+                        f"sort_tensors_in_optimizer: No optimizer state found for group '{group_name}'. "
+                        f"This might be a frozen tensor (e.g., .clone().detach()), which is OK."
                     )
-                    sys.exit(1)
 
-                for buffer_name in ["exp_avg", "exp_avg_sq"]:
-                    if buffer_name not in state:
-                        logging.debug(
-                            f"sort_tensors_in_optimizer: Missing '{buffer_name}' in optimizer "
-                            f"state for group '{group_name}'. Adam-like optimizer state is expected."
-                        )
-                        sys.exit(1)
-
-                    if state[buffer_name].shape[0] != old_size:
-                        logging.debug(
-                            f"sort_tensors_in_optimizer: In group '{group_name}', the "
-                            f"optimizer state '{buffer_name}' has shape[0] = "
-                            f"{state[buffer_name].shape[0]}, but the param size is {old_size}."
-                        )
-                        sys.exit(1)
-
-                # Now reorder exp_avg, exp_avg_sq
-                state["exp_avg"] = state["exp_avg"][sorted_indices]
-                state["exp_avg_sq"] = state["exp_avg_sq"][sorted_indices]
-
-                # Store the sorted parameter reference
                 optimizable_tensors[group_name] = param
 
             return optimizable_tensors
@@ -2558,6 +2767,8 @@ class GaussianModel:
         Handles the post-processing of newly created 3D Gaussian distributions.
         This function updates the voxel_gaussian_array and the optimizable tensors in the model.
         """
+
+        logging.debug("----- densification_postfix ----------")
 
         num_children_per_parent = 8  # Each parent spawns 8 children
 
@@ -2589,9 +2800,9 @@ class GaussianModel:
         new_xyz = (
             new_voxel_array.voxel_based_translations
         )  # Replace translation with voxel-based translations
-        new_scaling = (
-            torch.log(new_voxel_array.voxel_based_scales)
-        )  # Replace scaling with voxel-based scales        
+        new_scaling = torch.log(
+            new_voxel_array.voxel_based_scales
+        )  # Replace scaling with voxel-based scales
 
         tensor_dict = {
             "xyz": new_xyz,
@@ -2607,29 +2818,50 @@ class GaussianModel:
 
         self.sort_voxel_gaussian_array_and_tensors()
 
+        logging.debug("----- densification_postfix complete ----------")
+
     def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
         """
         对那些梯度超过一定阈值且尺度大于一定阈值的3D高斯进行分割操作。
         这意味着这些高斯可能过于庞大，覆盖了过多的空间区域，需要分割成更小的部分以提升细节。
         """
 
+        logging.debug("----- densify_and_split ----------")
+
         # Voxel process after densification
         exp_scaling = torch.exp(self._scaling)
         exp_scaling = exp_scaling.squeeze(1)
+        tensor_debug_print("exp_scaling", exp_scaling)
 
         original_voxel_nearest_level = self.voxel_gaussian_array.nearest_voxel_levels
-        original_voxel_based_scalings = self.voxel_gaussian_array.voxel_based_scales
+        original_voxel_based_scalings = (
+            self.voxel_gaussian_array.voxel_based_scales.squeeze(1)
+        )
         original_voxel_based_translation = (
             self.voxel_gaussian_array.voxel_based_translations
         )
         original_voxel_length = self.get_voxel_length(original_voxel_nearest_level)
 
+        tensor_debug_print("exp_scaling", exp_scaling)
+        tensor_debug_print(
+            "original_voxel_based_scalings", original_voxel_based_scalings
+        )
         current_scaling_to_original_scaling_ratios = (
             exp_scaling / original_voxel_based_scalings
+        )
+        tensor_debug_print(
+            "current_scaling_to_original_scaling_ratios",
+            current_scaling_to_original_scaling_ratios,
         )
 
         voxel_with_large_scaling_mask = torch.where(
             current_scaling_to_original_scaling_ratios >= 1.25, True, False
+        )
+        tensor_debug_print(
+            "voxel_with_large_scaling_mask", voxel_with_large_scaling_mask
+        )
+        logging.debug(
+            f"voxel_with_large_scaling_mask true, {voxel_with_large_scaling_mask.sum().item()}"
         )
 
         # TODO(yu zhang): let's divided by 2 now. Maybe 4 is better.
@@ -2660,6 +2892,7 @@ class GaussianModel:
         # Padded grad should have same size/demension of the point.
         padded_grad = torch.zeros((n_init_points), device="cuda")
         padded_grad[: grads.shape[0]] = grads.squeeze()
+        tensor_debug_print("padded_grad", padded_grad)
 
         # selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_or(
@@ -2668,9 +2901,10 @@ class GaussianModel:
         selected_pts_mask = torch.logical_and(
             selected_pts_mask, self.voxel_gaussian_array.lod_visible
         )
+        tensor_debug_print("selected_pts_mask", selected_pts_mask)
 
         self._scaling[selected_pts_mask] = torch.log(
-            exp_scaling[selected_pts_mask] * 3 / 4
+            exp_scaling[selected_pts_mask].unsqueeze(1) * 3 / 4
         )
 
         # TODO(yu zhang): lets assume the new-add the remaining is 1:3. Just a simple form
@@ -2679,10 +2913,23 @@ class GaussianModel:
         selected_pts_new_add_levels = original_voxel_nearest_level[selected_pts_mask]
         selected_pts_new_add_features_dc = self._features_dc[selected_pts_mask]
         selected_pts_new_add_features_rest = self._features_rest[selected_pts_mask]
-        selected_pts_new_add_voxel_based_translation = (
-            original_voxel_based_translation[selected_pts_mask]
-            + diff_translation_direction_voxel_index[selected_pts_mask]
-            * selected_pts_new_add_voxel_length
+        tensor_debug_print(
+            "original_voxel_based_translation[selected_pts_mask]",
+            original_voxel_based_translation[selected_pts_mask],
+        )
+        tensor_debug_print(
+            "diff_translation_direction_voxel_index[selected_pts_mask]",
+            diff_translation_direction_voxel_index[selected_pts_mask],
+        )
+        tensor_debug_print(
+            "selected_pts_new_add_voxel_length", selected_pts_new_add_voxel_length
+        )
+        selected_pts_new_add_voxel_based_translation = original_voxel_based_translation[
+            selected_pts_mask
+        ] + diff_translation_direction_voxel_index[
+            selected_pts_mask
+        ] * selected_pts_new_add_voxel_length.unsqueeze(
+            1
         )
         selected_pts_new_add_relative_position_index_hash = (
             self.get_relative_position_index_hash(
@@ -2702,48 +2949,122 @@ class GaussianModel:
         selectred_pts_new_add_in_existing_hash_indices = torch.searchsorted(
             self.voxel_gaussian_array.combined_hash, selected_pts_new_add_combined_hash
         )
-        existing_mask = (
-            selectred_pts_new_add_in_existing_hash_indices
-            < self.voxel_gaussian_array.combined_hash.size(0)
-        ) & (
-            self.voxel_gaussian_array.combined_hash[
-                selectred_pts_new_add_in_existing_hash_indices
-            ]
-            == selected_pts_new_add_combined_hash
-        )
+        tensor_debug_print("selected_pts_new_add_combined_hash", selected_pts_new_add_combined_hash)
+        tensor_debug_print("selectred_pts_new_add_in_existing_hash_indices", selectred_pts_new_add_in_existing_hash_indices)
+        tensor_debug_print("self.voxel_gaussian_array.combined_hash", self.voxel_gaussian_array.combined_hash)
+        
+        # Prevent out-of-bounds access by masking first
+        valid_mask = selectred_pts_new_add_in_existing_hash_indices < self.voxel_gaussian_array.combined_hash.size(0)
+
+        # Now apply the valid_mask before indexing
+        valid_indices = selectred_pts_new_add_in_existing_hash_indices[valid_mask]
+        valid_hashes = selected_pts_new_add_combined_hash[valid_mask]
+
+        # Safe comparison after masking
+        existing_match = self.voxel_gaussian_array.combined_hash[valid_indices] == valid_hashes
+
+        # Reconstruct the full existing_mask (all False by default, fill in True where matched)
+        existing_mask = torch.zeros_like(selectred_pts_new_add_in_existing_hash_indices, dtype=torch.bool)
+        existing_mask[valid_mask] = existing_match
 
         existing_indices = selectred_pts_new_add_in_existing_hash_indices[existing_mask]
+        tensor_debug_print("existing_indices", existing_indices)
 
         # Mix the existing with new add
-        self._scaling[existing_indices] = torch.log(
-            exp_scaling[existing_indices] + selected_pts_new_add_scaling[existing_mask]
+        tensor_debug_print(
+            "self._scaling[existing_indices]", self._scaling[existing_indices]
         )
-        self._features_dc[existing_indices] = self._features_dc[existing_indices] + selected_pts_new_add_features_dc[existing_mask] /4         
-        self._features_rest[existing_indices] = self._features_rest[existing_indices] + selected_pts_new_add_features_rest[existing_mask]/4
-        
-        # Create the new voxel gaussian array. Then cat and sort.
+        tensor_debug_print(
+            "exp_scaling[existing_indices]", exp_scaling[existing_indices]
+        )
+        tensor_debug_print(
+            "selected_pts_new_add_scaling[existing_mask]",
+            selected_pts_new_add_scaling[existing_mask],
+        )
+        self._scaling[existing_indices] = torch.log(
+            (
+                exp_scaling[existing_indices]
+                + selected_pts_new_add_scaling[existing_mask]
+            ).unsqueeze(1)
+        )
+        self._features_dc[existing_indices] = (
+            self._features_dc[existing_indices]
+            + selected_pts_new_add_features_dc[existing_mask] / 4
+        )
+        self._features_rest[existing_indices] = (
+            self._features_rest[existing_indices]
+            + selected_pts_new_add_features_rest[existing_mask] / 4
+        )
+
+        # Get unique new_add_mask
         new_add_mask = ~existing_mask
-        new_add_voxel_gaussian_array = self.create_unsorted_voxel_gaussian_array(selected_pts_new_add_voxel_length[new_add_mask],
-                                                                                 selected_pts_new_add_voxel_based_translation[new_add_mask])
-        new_add_tensor_dict = self.create_new_tensor_dict_from_voxel_gaussian_array(new_add_voxel_gaussian_array)
-        new_add_tensor_dict["scaling"]= torch.log(selected_pts_new_add_scaling[new_add_mask])
-        new_add_tensor_dict["f_dc"]= selected_pts_new_add_features_dc[new_add_mask]
-        new_add_tensor_dict["f_rest"]= selected_pts_new_add_features_rest[new_add_mask]
 
-        self.cat_voxel_gaussian_array_and_tensors(new_add_voxel_gaussian_array, new_add_tensor_dict)
+        new_add_combined_hash = selected_pts_new_add_combined_hash[new_add_mask]
+
+        unique_indices = get_unique_indices_jit_safe(new_add_combined_hash)
+
+        full_indices = torch.nonzero(new_add_mask, as_tuple=False).flatten()
+        final_selected_indices = full_indices[unique_indices]
+
+        new_add_mask[:] = False  # clear it
+        new_add_mask[final_selected_indices] = True
+
+        new_add_voxel_gaussian_array = self.create_unsorted_voxel_gaussian_array(
+            selected_pts_new_add_voxel_length[new_add_mask],
+            selected_pts_new_add_voxel_based_translation[new_add_mask],
+        )
+        new_add_tensor_dict = self.create_new_tensor_dict_from_voxel_gaussian_array(
+            new_add_voxel_gaussian_array
+        )
+
+        # TODO(yuzhang): this may be wrong?
+        new_add_tensor_dict["scaling"] = torch.log(
+            selected_pts_new_add_scaling[new_add_mask]
+        ).unsqueeze(1)
+
+        new_add_tensor_dict["f_dc"] = selected_pts_new_add_features_dc[new_add_mask]
+        new_add_tensor_dict["f_rest"] = selected_pts_new_add_features_rest[new_add_mask]
+
+        tensor_debug_print(
+            "new_add_tensor_dict[scaling]", new_add_tensor_dict["scaling"]
+        )
+        tensor_debug_print("new_add_tensor_dict[f_dc]", new_add_tensor_dict["f_dc"])
+        tensor_debug_print("new_add_tensor_dict[f_rest]", new_add_tensor_dict["f_rest"])
+
+        logging.debug(f"densify_and_split before cat_voxel_gaussian_array_and_tensors")
+        self.get_duplicate_voxel_mask()
+        self.cat_voxel_gaussian_array_and_tensors(
+            new_add_voxel_gaussian_array, new_add_tensor_dict
+        )
+
+        logging.debug(f"densify_and_split after cat_voxel_gaussian_array_and_tensors")
+        self.get_duplicate_voxel_mask()
+
         self.sort_voxel_gaussian_array_and_tensors()
-
+        logging.debug(f"after sort_voxel_gaussian_array_and_tensors")
 
         # TODO(yu zhang): seems like just call build_parent_child_relationships is good?
+        logging.debug("densify_and_split before build_parent_child_relationships ----------")
+        self.get_duplicate_voxel_mask()
         self.build_parent_child_relationships(with_optimizer_tensor=True)
+        logging.debug("densify_and_split after build_parent_child_relationships ----------")
+        self.get_duplicate_voxel_mask()
 
+        # TODO(yu zhang): I'm not sure if this is a good solution:
+        self.voxel_gaussian_array.voxel_based_scales = self.get_voxel_sphere_radius(self.voxel_gaussian_array.nearest_voxel_levels).unsqueeze(1)
+        self.voxel_gaussian_array.voxel_based_translations = self.get_voxel_center(self.voxel_gaussian_array.combined_hash)
+        self._xyz.data.copy_(self.voxel_gaussian_array.voxel_based_translations)
+        self._scaling.data.copy_(torch.log(self.voxel_gaussian_array.voxel_based_scales))
 
+        logging.debug("----- densify_and_split complete ----------")
 
     def densify_and_clone(self, grads, grad_threshold, scene_extent):
         """
         对那些梯度超过一定阈值且尺度小于一定阈值的3D高斯进行克隆操作。
         这意味着这些高斯在空间中可能表示的细节不足，需要通过克隆来增加细节。
         """
+
+        logging.debug("----- densify_and_clone ----------")
 
         # Extract points that satisfy the gradient condition
         # ??? Needs to look deeper?
@@ -2752,19 +3073,19 @@ class GaussianModel:
             torch.norm(grads, dim=-1) >= grad_threshold, True, False
         )
         # 在上述掩码的基础上，进一步过滤掉那些缩放（scaling）大于一定百分比（self.percent_dense）的场景范围（scene_extent）的点。这样可以确保新添加的点不会太远离原始数据。
-        selected_pts_mask = torch.logical_and(
-            selected_pts_mask,
-            torch.max(self.get_scaling, dim=1).values
-            <= self.percent_dense * scene_extent,
-        )
-        logging.debug("selected_pts_mask true, {selected_pts_mask.sum()}")
+        # selected_pts_mask = torch.logical_and(
+        #     selected_pts_mask,
+        #     torch.max(self.get_scaling, dim=1).values
+        #     <= self.percent_dense * scene_extent,
+        # )
+        logging.debug(f"selected_pts_mask true, {selected_pts_mask.sum()}")
         selected_pts_mask = torch.logical_and(
             selected_pts_mask, self.voxel_gaussian_array.lod_visible
         )
-        logging.debug("selected_pts_mask true, {selected_pts_mask.sum()}")
+        logging.debug(f"selected_pts_mask true, {selected_pts_mask.sum()}")
 
         # Should not have children yet. Could have children and expected children's pixel is large enough
-        has_no_children_mask = ~self.has_children_per_gaussian()
+        has_no_children_mask = ~self.voxel_gaussian_array.has_children_per_gaussian()
         could_has_children_mask = (
             self.voxel_gaussian_array.nearest_voxel_levels < self.max_voxel_level
         )
@@ -2773,18 +3094,20 @@ class GaussianModel:
             > self.voxel_gaussian_array.target_lod_pixel
         )
         selected_pts_mask = torch.logical_and(selected_pts_mask, ~has_no_children_mask)
-        logging.debug("selected_pts_mask true, {selected_pts_mask.sum()}")
+        logging.debug(f"selected_pts_mask true, {selected_pts_mask.sum()}")
         selected_pts_mask = torch.logical_and(
             selected_pts_mask, could_has_children_mask
         )
-        logging.debug("selected_pts_mask true, {selected_pts_mask.sum()}")
+        logging.debug(f"selected_pts_mask true, {selected_pts_mask.sum()}")
         selected_pts_mask = torch.logical_and(
             selected_pts_mask, children_lod_pixel_visible_mask
         )
-        logging.debug("selected_pts_mask true, {selected_pts_mask.sum()}")
+        logging.debug(f"selected_pts_mask true, {selected_pts_mask.sum()}")
 
         # 将克隆得到的新高斯分布的属性添加到模型中
         self.densification_postfix(selected_pts_mask)
+
+        logging.debug("----- densify_and_clone complete ----------")
 
     def voxelize_translation_and_scaling(self):
         exp_scaling = torch.exp(self._scaling)
@@ -2798,7 +3121,6 @@ class GaussianModel:
             nearest_voxel_levels
         )  # Batch processing
         # No need to repeat(1, 3)
-        voxel_based_scales = torch.log(voxel_based_scales)[..., None]
 
         # Calculate voxel-based translations using batch-wise operation
         voxel_based_translation = self.get_nearest_voxel_center(
@@ -2807,7 +3129,7 @@ class GaussianModel:
 
         # Update the values of _xyz and _scaling in-place without resetting gradients
         self._xyz.data.copy_(voxel_based_translation)
-        self._scaling.data.copy_(voxel_based_scales)
+        self._scaling.data.copy_(torch.log(voxel_based_scales))
 
     def loss_voxelize_translation_and_scaling(self):
         # print
@@ -2865,45 +3187,53 @@ class GaussianModel:
         grads[grads.isnan()] = 0.0
 
         # 根据梯度和尺寸阈值进行克隆或分割操作
+
+
+        logging.debug(f"before get_duplicate_voxel_mask")
+        self.get_duplicate_voxel_mask()
         self.densify_and_clone(grads, max_grad, extent)
-        
+
+        logging.debug(f"after get_duplicate_voxel_mask")
+        self.get_duplicate_voxel_mask()
+
         self.densify_and_split(grads, max_grad, extent)
+
+        logging.debug(f"after densify_and_split")
+        self.get_duplicate_voxel_mask()
 
         # 根据梯度和尺寸阈值进行克隆或分割操作
         prune_mask = (self.get_opacity < min_opacity).squeeze()
+        logging.debug(f"prune_mask.true: {prune_mask.sum()}")
 
         # Try delete very small gaussians?
         exp_scaling = torch.exp(self._scaling)
         exp_scaling = exp_scaling.squeeze(1)  # Shape becomes [135041]
-        nearest_voxel_levels = self.get_nearest_voxel_level(
+        nearest_voxel_levels_without_clamp = self.get_nearest_voxel_level(
             2 * exp_scaling, without_clamp=True
         )
-        high_voxel_levels = nearest_voxel_levels > self.max_voxel_level
+        high_voxel_levels = nearest_voxel_levels_without_clamp > self.max_voxel_level
         prune_mask = torch.logical_or(prune_mask, high_voxel_levels)
+        logging.debug(f"prune_mask.true: {prune_mask.sum()}")
 
         # Try remove duplicate voxels
-        nearest_voxel_index = self.get_nearest_voxel_index(
-            nearest_voxel_levels, self._xyz
-        )
 
-        combined_voxel_data = torch.cat(
-            [nearest_voxel_levels.unsqueeze(1), nearest_voxel_index], dim=1
-        )
-
-        unique_voxels, inverse_indices = torch.unique(
-            combined_voxel_data, dim=0, return_inverse=True
-        )
-
-        occurrences = torch.bincount(inverse_indices)
-
-        # We shold not see duplicate voxel any more?
-        duplicate_voxel_mask = occurrences[inverse_indices] > 1
-        logging.debug("duplicate_voxel_mask.true: {duplicate_voxel_mask.sum()}")
+        # TODO(yu zhang): We shold not see duplicate voxel any more?
+        duplicate_voxel_mask = self.get_duplicate_voxel_mask()
+        logging.debug(f"duplicate_voxel_mask.true: {duplicate_voxel_mask.sum()}")
 
         prune_mask = torch.logical_or(prune_mask, duplicate_voxel_mask)
         prune_indices = prune_mask.nonzero(as_tuple=False).squeeze()
 
-        prune_and_dependent_mask = self.get_mask_for_gaussians_descendants(prune_indices)
+        tensor_debug_print("prune_indices", prune_indices)
+        tensor_distribution_debug_print("prune_indices", prune_indices)
+
+
+        # sys.exit("debug print")
+
+        prune_and_dependent_mask = self.get_mask_for_gaussians_descendants(
+            self.voxel_gaussian_array, prune_indices
+        )
+        tensor_debug_print("prune_and_dependent_mask", prune_indices)
 
         # if max_screen_size:
         #     big_points_vs = self.max_radii2D > max_screen_size
@@ -2912,6 +3242,8 @@ class GaussianModel:
         #     prune_mask = torch.logical_or(
         #         torch.logical_or(prune_mask, big_points_vs), big_points_ws
         #     )
+        
+        # TODO(yu zhang): comment this
         self.prune_points(prune_and_dependent_mask)
 
         # self.voxelize_translation_and_scaling()
