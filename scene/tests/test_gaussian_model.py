@@ -1,7 +1,9 @@
 import pytest
 import torch
 from scene.gaussian_model import GaussianModel, VoxelGaussianArray, get_gaussian_array, logging
+import scene.gaussian_model as gaussian_model
 
+gaussian_model.PRINT_TENSOR_VALUES = True
 
 # def test_has_children_per_gaussian():
 #     # Create a children_hashes tensor for 3 gaussians (each row represents one gaussian's 8 children)
@@ -633,8 +635,6 @@ def test_build_parent_child_relationships_batch_2():
     ], dtype=torch.float32, device='cuda')
 
     gaussians = GaussianModel(sh_degree=3, input_max_voxel_length=2, input_max_voxel_level=3)
-
-    
 
     gaussians.voxel_gaussian_array = gaussians.create_unsorted_voxel_gaussian_array(raw_lengths, raw_translations)
     gaussians.voxel_gaussian_array = gaussians.sort_gaussians(gaussians.voxel_gaussian_array)
