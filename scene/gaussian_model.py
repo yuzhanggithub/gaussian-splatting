@@ -287,6 +287,28 @@ class VoxelGaussianArray:
             torch.Tensor: A 1D boolean tensor of length N.
         """
         return (self.children_hashes != -1).any(dim=1)
+    
+    def count_and_print_children(self) -> None:
+        """
+        For each nearest voxel level, prints a single-line histogram of the number of Gaussians
+        having exactly 0–8 children.
+        """
+
+       # Count number of children per Gaussian
+        counts = (self.children_hashes != -1).sum(dim=1)  # shape: (N,)
+        levels = self.nearest_voxel_levels  # shape: (N,)
+
+        unique_levels = torch.unique(levels)
+
+        for level in unique_levels:
+            mask = levels == level
+            level_counts = counts[mask]
+            histogram = torch.bincount(level_counts, minlength=9)
+            total = mask.sum().item()
+
+            # Format histogram string
+            histogram_str = ', '.join(f'{i}:{n}' for i, n in enumerate(histogram.tolist()))
+            logging.debug(f"Level {level.item()} — Total Gaussians: {total} — [{histogram_str}]")
 
     def set_viewpoint_camera_and_target_lod_pixel(
         self, viewpoint_camera, target_lod_pixel
@@ -321,7 +343,8 @@ class VoxelGaussianArray:
 
         # tensor_debug_print("self.lod_pixel", self.lod_pixel, True)
 
-        tensor_distribution_debug_print("self.lod_pixel", self.lod_pixel, per_dim=True)
+        # tensor_distribution_debug_print("self.lod_pixel", self.lod_pixel, per_dim=True)
+        # self.count_and_print_children()
 
     def update_lod_visible(self, max_voxel_level):
         # logging.debug("----- update_lod_visible ----------")
@@ -396,7 +419,7 @@ class VoxelGaussianArray:
             cur_visible_mask = torch.zeros_like(cur_visible_mask, dtype=torch.bool)
             cur_visible_mask[valid_visible_children_order] = True
 
-        logging.debug(f"self.lod_visible true, {self.lod_visible.sum().item()}")
+        # logging.debug(f"self.lod_visible true, {self.lod_visible.sum().item()}")
 
 
 
@@ -986,7 +1009,7 @@ class GaussianModel:
 
         # TODO(yu zhang): We shold not see duplicate voxel any more?
         combined_hash_duplicate_voxel_mask = combined_hash_occurrences[combined_hash_inverse_indices] > 1
-        logging.debug(f"combined_hash_duplicate_voxel_mask.true: {combined_hash_duplicate_voxel_mask.sum()}")
+        # logging.debug(f"combined_hash_duplicate_voxel_mask.true: {combined_hash_duplicate_voxel_mask.sum()}")
 
 
 
@@ -1011,15 +1034,15 @@ class GaussianModel:
         occurrences = torch.bincount(inverse_indices)
         duplicate_voxel_mask = occurrences[inverse_indices] > 1
 
-        logging.debug(f"duplicate_voxel_mask.true: {duplicate_voxel_mask.sum()}")
-        tensor_distribution_debug_print("occurrences", occurrences)
+        # logging.debug(f"duplicate_voxel_mask.true: {duplicate_voxel_mask.sum()}")
+        # tensor_distribution_debug_print("occurrences", occurrences)
 
         # Print up to 5 duplicate voxel groups by their combined_hash values
         duplicate_voxel_ids = torch.nonzero(occurrences > 1, as_tuple=False).flatten()
         num_examples = min(5, duplicate_voxel_ids.numel())
 
         if num_examples > 0:
-            logging.debug("Showing up to 5 duplicate voxel groups (combined_hash values):")
+            # logging.debug("Showing up to 5 duplicate voxel groups (combined_hash values):")
             for voxel_id in duplicate_voxel_ids[:num_examples]:
                 voxel_value = unique_voxels[voxel_id]
                 matching_indices = torch.nonzero(inverse_indices == voxel_id).squeeze()
@@ -1027,9 +1050,9 @@ class GaussianModel:
                     matching_indices = matching_indices.unsqueeze(0)
 
                 matching_hashes = self.voxel_gaussian_array.combined_hash[matching_indices]
-                logging.debug(f"Voxel: {voxel_value.tolist()} -> combined_hashes: {matching_hashes.tolist()}")
-        else:
-            logging.debug("No duplicate voxel groups found.")
+                # logging.debug(f"Voxel: {voxel_value.tolist()} -> combined_hashes: {matching_hashes.tolist()}")
+        # else:
+            # logging.debug("No duplicate voxel groups found.")
         return duplicate_voxel_mask
 
     def get_relative_position_index_parent_level(
@@ -2827,6 +2850,7 @@ class GaussianModel:
         """
 
         logging.debug("----- densify_and_split ----------")
+        self.voxel_gaussian_array.count_and_print_children()
 
         # Voxel process after densification
         exp_scaling = torch.exp(self._scaling)
@@ -3055,6 +3079,8 @@ class GaussianModel:
         self.voxel_gaussian_array.voxel_based_translations = self.get_voxel_center(self.voxel_gaussian_array.combined_hash)
         self._xyz.data.copy_(self.voxel_gaussian_array.voxel_based_translations)
         self._scaling.data.copy_(torch.log(self.voxel_gaussian_array.voxel_based_scales))
+
+        self.voxel_gaussian_array.count_and_print_children()
 
         logging.debug("----- densify_and_split complete ----------")
 
