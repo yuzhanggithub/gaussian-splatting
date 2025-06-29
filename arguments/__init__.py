@@ -48,8 +48,8 @@ class ModelParams(ParamGroup):
     def __init__(self, parser, sentinel=False):
         self.sh_degree = 3
         # TODO(yu): give some default numbers now
-        self.voxel_length = 2
-        self.voxel_level = 7
+        self.voxel_length = 0.25
+        self.voxel_level = 4
         self._source_path = ""
         self._model_path = ""
         self._images = "images"

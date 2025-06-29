@@ -24,6 +24,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
 
     pc.voxel_gaussian_array.set_viewpoint_camera_and_target_lod_pixel(viewpoint_camera, target_lod_pixel=10)
     pc.voxel_gaussian_array.update_lod_visible(max_voxel_level=pc.max_voxel_level)
+    pc.voxel_gaussian_array.update_lod_visible_counter()
  
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
     screenspace_points = torch.zeros_like(pc.get_visible_xyz, dtype=pc.get_visible_xyz.dtype, requires_grad=True, device="cuda") + 0

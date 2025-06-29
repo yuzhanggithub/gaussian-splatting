@@ -41,6 +41,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     # 初始化场景对象，加载数据集和对应的相机参数
     scene = Scene(dataset, gaussians)
 
+    gaussians.set_debug_output_path(scene.model_path)
+
     # 为高斯模型参数设置优化器和学习率调度器
     gaussians.training_setup(opt)
 
