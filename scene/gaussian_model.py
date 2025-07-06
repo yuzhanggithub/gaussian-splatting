@@ -2981,28 +2981,28 @@ class GaussianModel:
         logging.debug(
             f"voxel_with_large_scaling_mask true, {voxel_with_large_scaling_mask.sum().item()}"
         )
+        logging.debug(f"voxel_with_large_scaling_mask.dtype{voxel_with_large_scaling_mask.dtype}")
+        tensor_debug_print("voxel_with_large_scaling_mask", voxel_with_large_scaling_mask)
 
         # TODO(yu zhang): let's divided by 2 now. Maybe 4 is better.
 
         diff_translation = self._xyz - original_voxel_based_translation
         diff_translation_voxel_length = original_voxel_length / 2
         diff_translation_voxel_length = diff_translation_voxel_length[:, None]
-        diff_translation_voxel_index = torch.floor(
+        diff_translation_voxel_index = torch.round(
             diff_translation / diff_translation_voxel_length
         ).long()
         diff_translation_voxel_index = torch.clamp(
             diff_translation_voxel_index, min=-1, max=1
         )
-        diff_translation_voxel_index_hash = self.get_voxel_index_as_hash(
-            diff_translation_voxel_index
+
+        voxel_moved_mask = (diff_translation_voxel_index != 0).any(dim=1)
+        logging.debug(
+            f"voxel_moved_mask true, {voxel_moved_mask.sum().item()}"
         )
 
-        voxel_moved_mask = torch.where(
-            diff_translation_voxel_index_hash != 0, True, False
-        )
-        logging.debug(
-            f"voxel_moved_mask true, {voxel_with_large_scaling_mask.sum().item()}"
-        )
+        logging.debug(f"voxel_moved_mask.dtype{voxel_moved_mask.dtype}")
+        tensor_debug_print("voxel_moved_mask", voxel_moved_mask)
 
         diff_translation_direction_voxel_index = torch.sign(
             self._xyz - original_voxel_based_translation
@@ -3019,6 +3019,7 @@ class GaussianModel:
         selected_pts_mask = torch.logical_or(
             voxel_with_large_scaling_mask, voxel_moved_mask
         )
+        logging.debug(f"selected_pts_mask true {selected_pts_mask.sum().item()}")
         selected_pts_mask = torch.logical_and(
             selected_pts_mask, self.voxel_gaussian_array.lod_visible
         )
