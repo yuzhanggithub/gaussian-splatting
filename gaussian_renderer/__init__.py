@@ -22,7 +22,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     Background tensor (bg_color) must be on GPU!
     """
 
-    pc.voxel_gaussian_array.set_viewpoint_camera_and_target_lod_pixel(viewpoint_camera, target_lod_pixel=10)
+    pc.voxel_gaussian_array.set_viewpoint_camera_and_target_lod_pixel(viewpoint_camera, target_lod_pixel=2)
     pc.voxel_gaussian_array.update_lod_visible(max_voxel_level=pc.max_voxel_level)
     pc.voxel_gaussian_array.update_lod_visible_counter()
  

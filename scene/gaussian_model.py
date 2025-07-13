@@ -28,6 +28,7 @@ from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
 import math
+import matplotlib.pyplot as plt
 
 from dataclasses import dataclass
 from typing import Optional
@@ -299,52 +300,129 @@ class VoxelGaussianArray:
         return (self.children_hashes != -1).any(dim=1)
     
     
-
-    def count_and_save_children(self, debug_output_path) -> None:
+    def save_per_level_plys(self, debug_output_path):
         """
-        For each voxel level:
-        1. Appends histogram of # children (0–8) to a CSV.
-        2. For each child count (0–8), appends histogram of lod_visible_counter in 6 bins to another CSV.
+        Save separate PLY files per voxel level.
+        Points with children are brighter.
+        Points without children are darker.
+
+        Args:
+            debug_output_path (str): Directory to save PLY files.
         """
+        positions = self.voxel_based_translations.cpu().numpy()
+        levels = self.nearest_voxel_levels.cpu().numpy()
+        children_counts = (self.children_hashes != -1).sum(dim=1).cpu().numpy()
 
-        counts = (self.children_hashes != -1).sum(dim=1)
-        levels = self.nearest_voxel_levels
-        lod_visible_counts = self.lod_visible_counter
-        max_visible = lod_visible_counts.max().item()
-        unique_levels = torch.unique(levels)
+        unique_levels = np.unique(levels)
+        cmap = plt.get_cmap('plasma')
 
-        # Prepare paths
         os.makedirs(debug_output_path, exist_ok=True)
-        children_csv_path = os.path.join(debug_output_path, 'children_histogram.csv')
-        visible_csv_path = os.path.join(debug_output_path, 'visible_counter_histogram.csv')
 
-        # Determine if headers need to be written (only if file doesn't exist or is empty)
-        write_children_header = not os.path.exists(children_csv_path) or os.path.getsize(children_csv_path) == 0
-        write_visible_header = not os.path.exists(visible_csv_path) or os.path.getsize(visible_csv_path) == 0
+        for level in unique_levels:
+            mask = levels == level
 
-        # Open files in append mode
-        with open(children_csv_path, 'a', newline='') as f1, open(visible_csv_path, 'a', newline='') as f2:
-            children_writer = csv.writer(f1)
-            visible_writer = csv.writer(f2)
+            positions_level = positions[mask]
+            children_level = children_counts[mask]
 
-            # Write headers if needed
-            if write_children_header:
-                children_writer.writerow(['Level', 'Total_Gaussians'] + [f'Children_{i}' for i in range(9)])
-            if write_visible_header:
-                visible_writer.writerow([
-                    'Level', 'Children_Count', 'Bin_0_[0]', 'Bin_1_[1-100]', 'Bin_2_[101-200]',
-                    'Bin_3_[201-300]', f'Bin_4_[301-{max_visible - 1}]', f'Bin_5_[{max_visible}]'
-                ])
+            normalized_level = level / unique_levels.max()
+            r_base, g_base, b_base, _ = cmap(normalized_level)
+            r_base = int(r_base * 255)
+            g_base = int(g_base * 255)
+            b_base = int(b_base * 255)
 
-            # Write data
+            output_path = os.path.join(debug_output_path, f'level_{int(level)}.ply')
+
+            if os.path.exists(output_path):
+                os.remove(output_path)
+
+            num_points = positions_level.shape[0]
+            print(f"Saving {num_points} points to {output_path}")
+
+            with open(output_path, 'w') as f:
+                f.write("ply\n")
+                f.write("format ascii 1.0\n")
+                f.write(f"element vertex {num_points}\n")
+                f.write("property float x\n")
+                f.write("property float y\n")
+                f.write("property float z\n")
+                f.write("property uchar red\n")
+                f.write("property uchar green\n")
+                f.write("property uchar blue\n")
+                f.write("end_header\n")
+
+                for pos, child_count in zip(positions_level, children_level):
+                    # Apply contrast adjustment
+                    contrast_shift = 60  # Stronger contrast than 30
+                    if child_count > 0:
+                        # Brighter
+                        r = np.clip(r_base + contrast_shift, 0, 255)
+                        g = np.clip(g_base + contrast_shift, 0, 255)
+                        b = np.clip(b_base + contrast_shift, 0, 255)
+                    else:
+                        # Darker
+                        r = np.clip(r_base - contrast_shift, 0, 255)
+                        g = np.clip(g_base - contrast_shift, 0, 255)
+                        b = np.clip(b_base - contrast_shift, 0, 255)
+
+                    f.write("{:.6f} {:.6f} {:.6f} {} {} {}\n".format(
+                        float(pos[0]), float(pos[1]), float(pos[2]),
+                        int(r), int(g), int(b)
+                    ))
+
+
+    def count_and_save_children(self, debug_output_path, print_to_console=False) -> None:
+        """
+        Generates two sets of histograms:
+        1. All Gaussians
+        2. Only lod_visible Gaussians
+
+        Each includes:
+        - Histogram of children counts
+        - Histogram of lod_visible_counter per child count
+
+        If print_to_console=True, print both reports to console.
+        If False, save to CSVs.
+        """
+        def process_subset(counts, levels, lod_visible_counts, label_prefix, print_to_console):
+            max_visible = lod_visible_counts.max().item()
+            unique_levels = torch.unique(levels)
+
+            if not print_to_console:
+                os.makedirs(debug_output_path, exist_ok=True)
+                children_csv_path = os.path.join(debug_output_path, label_prefix + 'children_histogram.csv')
+                visible_csv_path = os.path.join(debug_output_path, label_prefix + 'visible_counter_histogram.csv')
+
+                write_children_header = not os.path.exists(children_csv_path) or os.path.getsize(children_csv_path) == 0
+                write_visible_header = not os.path.exists(visible_csv_path) or os.path.getsize(visible_csv_path) == 0
+
+                f1 = open(children_csv_path, 'a', newline='')
+                f2 = open(visible_csv_path, 'a', newline='')
+                children_writer = csv.writer(f1)
+                visible_writer = csv.writer(f2)
+
+                if write_children_header:
+                    children_writer.writerow(['Level', 'Total_Gaussians'] + [f'Children_{i}' for i in range(9)])
+                if write_visible_header:
+                    visible_writer.writerow([
+                        'Level', 'Children_Count', 'Bin_0_[0]', 'Bin_1_[1-100]', 'Bin_2_[101-200]',
+                        'Bin_3_[201-300]', f'Bin_4_[301-{max_visible - 1}]', f'Bin_5_[{max_visible}]'
+                    ])
+            else:
+                f1 = f2 = children_writer = visible_writer = None
+
             for level in unique_levels:
-                mask = levels == level
-                level_counts = counts[mask]
-                level_visible = lod_visible_counts[mask]
-                total = mask.sum().item()
+                level_mask = levels == level
+                level_counts = counts[level_mask]
+                level_visible = lod_visible_counts[level_mask]
+                total = level_mask.sum().item()
 
                 child_hist = torch.bincount(level_counts, minlength=9).tolist()
-                children_writer.writerow([level.item(), total] + child_hist)
+
+                if print_to_console:
+                    logging.debug(f"[{label_prefix}] Level {level.item()}, Total Gaussians: {total}")
+                    logging.debug(f"[{label_prefix}] Children histogram: {child_hist}")
+                else:
+                    children_writer.writerow([level.item(), total] + child_hist)
 
                 for child_count in range(9):
                     child_mask = level_counts == child_count
@@ -367,7 +445,29 @@ class VoxelGaussianArray:
                         elif v == max_visible:
                             bin_counts[5] += 1
 
-                    visible_writer.writerow([level.item(), child_count] + bin_counts)
+                    if print_to_console:
+                        logging.debug(f"[{label_prefix}] Level {level.item()}, Child count {child_count}, Visible bins: {bin_counts}")
+                    else:
+                        visible_writer.writerow([level.item(), child_count] + bin_counts)
+
+            if not print_to_console:
+                f1.close()
+                f2.close()
+
+        # Base data
+        counts_all = (self.children_hashes != -1).sum(dim=1)
+        levels_all = self.nearest_voxel_levels
+        lod_visible_counts_all = self.lod_visible_counter
+
+        # lod_visible-only subset
+        visible_mask = self.lod_visible
+        counts_visible = counts_all[visible_mask]
+        levels_visible = levels_all[visible_mask]
+        lod_visible_counts_visible = lod_visible_counts_all[visible_mask]
+
+        # Process both: all data and lod_visible-only
+        process_subset(counts_all, levels_all, lod_visible_counts_all, "", print_to_console)
+        process_subset(counts_visible, levels_visible, lod_visible_counts_visible, "lod_visible_", print_to_console)
 
 
     def set_viewpoint_camera_and_target_lod_pixel(
@@ -383,6 +483,8 @@ class VoxelGaussianArray:
         tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
         campos = viewpoint_camera.camera_center
         unit_pixel = min(image_height / tanfovy, image_width / tanfovx)
+        # logging.debug(f"image_height{image_height}")
+        # logging.debug(f"image_width{image_width}")
         # logging.debug(f"unit_pixel{unit_pixel}")
 
         # logging.debug(f"campos{campos}")
@@ -1542,9 +1644,13 @@ class GaussianModel:
         os.makedirs(debug_output_path, exist_ok=True)
         children_csv_path = os.path.join(debug_output_path, 'children_histogram.csv')
         visible_csv_path = os.path.join(debug_output_path, 'visible_counter_histogram.csv')
+        lod_visible_children_csv_path = os.path.join(debug_output_path, 'lod_visible_children_histogram.csv')
+        lod_visible_visible_csv_path = os.path.join(debug_output_path, 'lod_visible_visible_counter_histogram.csv')
+
+        debug_ply_path = os.path.join(debug_output_path, 'debug_ply.ply')
 
         # Delete existing files if they exist
-        for path in [children_csv_path, visible_csv_path]:
+        for path in [children_csv_path, visible_csv_path, lod_visible_children_csv_path, lod_visible_visible_csv_path, debug_ply_path]:
             if os.path.exists(path):
                 os.remove(path)
 
@@ -1691,9 +1797,9 @@ class GaussianModel:
         # No rotation optimized.
         # self._rotation = sorted_optimizable_tensors["rotation"]
 
-        self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+        self.xyz_gradient_accum = self.xyz_gradient_accum[sorted_order]
+        self.denom = self.denom[sorted_order]
+        self.max_radii2D = self.max_radii2D[sorted_order]
 
     def sort_and_deduplicate_voxels(
         self, gaussians: VoxelGaussianArray
@@ -2557,45 +2663,6 @@ class GaussianModel:
             l.append("rot_{}".format(i))
         return l
 
-    def save_ply(self, path):
-        mkdir_p(os.path.dirname(path))
-
-        voxel_levels = self.voxel_level.detach().cpu().numpy()
-        xyz = self._xyz.detach().cpu().numpy()
-        normals = np.zeros_like(xyz)
-        f_dc = (
-            self._features_dc.detach()
-            .transpose(1, 2)
-            .flatten(start_dim=1)
-            .contiguous()
-            .cpu()
-            .numpy()
-        )
-        f_rest = (
-            self._features_rest.detach()
-            .transpose(1, 2)
-            .flatten(start_dim=1)
-            .contiguous()
-            .cpu()
-            .numpy()
-        )
-        opacities = self._opacity.detach().cpu().numpy()
-        scale = self._scaling.detach().cpu().numpy()
-        rotation = self._rotation.detach().cpu().numpy()
-
-        dtype_full = [
-            (attribute, "f4") for attribute in self.construct_list_of_attributes()
-        ]
-
-        elements = np.empty(xyz.shape[0], dtype=dtype_full)
-        attributes = np.concatenate(
-            (voxel_levels, xyz, normals, f_dc, f_rest, opacities, scale, rotation),
-            axis=1,
-        )
-        elements[:] = list(map(tuple, attributes))
-        el = PlyElement.describe(elements, "vertex")
-        PlyData([el]).write(path)
-
     def reset_opacity(self):
         """
         重置不透明度参数。这个方法将所有的不透明度值设置为一个较小的值(但不是0),以避免在训练过程中因为不透明度过低而导致的问题。
@@ -3182,6 +3249,7 @@ class GaussianModel:
         self._scaling.data.copy_(torch.log(self.voxel_gaussian_array.voxel_based_scales))
 
         self.voxel_gaussian_array.count_and_save_children(self.debug_output_path)
+        self.voxel_gaussian_array.save_per_level_plys(self.debug_output_path)
 
         logging.debug("----- densify_and_split complete ----------")
 
@@ -3196,9 +3264,12 @@ class GaussianModel:
         # Extract points that satisfy the gradient condition
         # ??? Needs to look deeper?
         # 建一个掩码，标记满足梯度条件的点。具体来说，对于每个点，计算其梯度的L2范数，如果大于等于指定的梯度阈值，则标记为True，否则标记为False。
+        grad_norm = torch.norm(grads, dim=-1)
+        tensor_distribution_debug_print("grad_norm", grad_norm)
         selected_pts_mask = torch.where(
-            torch.norm(grads, dim=-1) >= grad_threshold, True, False
+            grad_norm >= grad_threshold, True, False
         )
+        logging.debug(f"large grad, {selected_pts_mask.sum()}")
         # 在上述掩码的基础上，进一步过滤掉那些缩放（scaling）大于一定百分比（self.percent_dense）的场景范围（scene_extent）的点。这样可以确保新添加的点不会太远离原始数据。
         # selected_pts_mask = torch.logical_and(
         #     selected_pts_mask,
@@ -3210,9 +3281,11 @@ class GaussianModel:
             selected_pts_mask, self.voxel_gaussian_array.lod_visible
         )
         logging.debug(f"visible, with large grad, {selected_pts_mask.sum()}")
+        tensor_distribution_debug_print("self.voxel_gaussian_array.lod_pixel[visible, with large grad]", self.voxel_gaussian_array.lod_pixel[selected_pts_mask])
 
         # Should not have children yet. Could have children and expected children's pixel is large enough
-        has_no_children_mask = ~self.voxel_gaussian_array.has_children_per_gaussian()
+        has_children_mask = self.voxel_gaussian_array.has_children_per_gaussian()
+        has_no_children_mask = ~has_children_mask
         could_has_children_mask = (
             self.voxel_gaussian_array.nearest_voxel_levels < self.max_voxel_level
         )
@@ -3220,16 +3293,24 @@ class GaussianModel:
             self.voxel_gaussian_array.lod_pixel / 2
             > self.voxel_gaussian_array.target_lod_pixel
         )
+        logging.debug(f"children_lod_pixel_visible_mask true, {children_lod_pixel_visible_mask.sum()}")
+        temp_selected_pts_mask = torch.logical_and(selected_pts_mask, has_no_children_mask)
+        logging.debug(f"visible, with large grad, has_children, {temp_selected_pts_mask.sum()}")
+        tensor_distribution_debug_print("self.voxel_gaussian_array.lod_pixel[visible, with large grad, has_children]", self.voxel_gaussian_array.lod_pixel[temp_selected_pts_mask])
+        
+        
         selected_pts_mask = torch.logical_and(selected_pts_mask, ~has_no_children_mask)
         logging.debug(f"visible, with large grad, has_no_children, {selected_pts_mask.sum()}")
+        tensor_distribution_debug_print("self.voxel_gaussian_array.lod_pixel[visible, with large grad, has_no_children]", self.voxel_gaussian_array.lod_pixel[selected_pts_mask])
         selected_pts_mask = torch.logical_and(
             selected_pts_mask, could_has_children_mask
         )
+        tensor_distribution_debug_print("self.voxel_gaussian_array.lod_pixel[visible, with large grad, has_no_children, could_has_children]", self.voxel_gaussian_array.lod_pixel[selected_pts_mask])
         logging.debug(f"visible, with large grad, has_no_children, could_has_children {selected_pts_mask.sum()}")
         selected_pts_mask = torch.logical_and(
             selected_pts_mask, children_lod_pixel_visible_mask
         )
-        logging.debug(f"visible, with large grad, has_no_children, could_has_children, new_lod_pixel_visible, {selected_pts_mask.sum()}")
+        logging.debug(f"visible, with large grad, has_no_children, could_has_children, children_lod_pixel_visible, {selected_pts_mask.sum()}")
 
         # 将克隆得到的新高斯分布的属性添加到模型中
         self.densification_postfix(selected_pts_mask)
@@ -3311,6 +3392,8 @@ class GaussianModel:
 
         # 计算3D高斯中心的累积梯度并修正NaN值
         grads = self.xyz_gradient_accum / self.denom
+        tensor_distribution_debug_print("xyz_gradient_accum", self.xyz_gradient_accum)
+        tensor_distribution_debug_print("self.denom", self.denom)
         grads[grads.isnan()] = 0.0
 
         # 根据梯度和尺寸阈值进行克隆或分割操作
@@ -3389,10 +3472,16 @@ class GaussianModel:
     def add_lod_densification_stats(
         self, lod_viewspace_point_tensor, lod_update_filter
     ):
+        visible_indices = torch.where(self.voxel_gaussian_array.lod_visible)[0]
+        absolute_indices = visible_indices[lod_update_filter]  # Convert to global indices
+
         # ??? local gradient may be very large/small, average gradient will more smooth.
-        self.xyz_gradient_accum[self.voxel_gaussian_array.lod_visible][
-            lod_update_filter
-        ] += torch.norm(
+        self.xyz_gradient_accum[absolute_indices] += torch.norm(
             lod_viewspace_point_tensor.grad[lod_update_filter, :2], dim=-1, keepdim=True
         )
-        self.denom[self.voxel_gaussian_array.lod_visible][lod_update_filter] += 1
+        self.denom[absolute_indices] += 1
+        # logging.debug(f"self.voxel_gaussian_array.lod_visible.true: {self.voxel_gaussian_array.lod_visible.sum()}")
+        # tensor_debug_print("lod_update_filter", lod_update_filter)
+        # tensor_distribution_debug_print("lod_update_filter", lod_update_filter)
+        # tensor_distribution_debug_print("xyz_gradient_accum", self.xyz_gradient_accum)
+        # tensor_distribution_debug_print("self.denom", self.denom)
