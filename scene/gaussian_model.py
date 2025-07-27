@@ -3552,11 +3552,20 @@ class GaussianModel:
         logging.debug(f"duplicate_voxel_mask.true: {duplicate_voxel_mask.sum()}")
 
         prune_mask = torch.logical_or(prune_mask, duplicate_voxel_mask)
+
+        # try remove the root voxel without children?
+        root_voxel_mask = self.voxel_gaussian_array.nearest_voxel_levels == 0
+        has_no_children_mask = ~self.voxel_gaussian_array.has_children_per_gaussian()
+        root_without_children_mask = torch.logical_and(root_voxel_mask, has_no_children_mask)
+        logging.debug(f"root_without_children_mask.true: {root_without_children_mask.sum()}")
+
+        prune_mask = torch.logical_or(prune_mask, root_without_children_mask)
+        logging.debug(f"prune_mask.true: {prune_mask.sum()}")
+
         prune_indices = prune_mask.nonzero(as_tuple=False).squeeze()
 
         tensor_debug_print("prune_indices", prune_indices)
         tensor_distribution_debug_print("prune_indices", prune_indices)
-
 
         # sys.exit("debug print")
 
