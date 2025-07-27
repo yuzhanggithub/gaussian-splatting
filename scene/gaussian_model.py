@@ -3317,6 +3317,126 @@ class GaussianModel:
 
         logging.debug("----- densify_and_clone complete ----------")
 
+    def update_lod_visible_parent_color_and_scale(self):
+        logging.debug("---- update_lod_visible_parent_color_and_scale start ----")
+
+        not_root_voxel_mask = self.voxel_gaussian_array.nearest_voxel_levels != 0
+        cur_update_children_mask = self.voxel_gaussian_array.lod_visible.clone()
+
+        for level in range(self.max_voxel_level, 0, -1):
+            logging.debug(f"level {level}")
+            if not cur_update_children_mask.any():
+                break
+
+            cur_valid_update_children_mask = cur_update_children_mask & not_root_voxel_mask
+            tensor_debug_print("cur_valid_update_children_mask", cur_valid_update_children_mask)
+            if not cur_valid_update_children_mask.any():
+                break
+
+            cur_to_update_parent_voxel_levels = (
+                self.voxel_gaussian_array.nearest_voxel_levels[cur_valid_update_children_mask] - 1
+            )
+
+            cur_to_update_children_relative_position_index_hash = (
+                self.voxel_gaussian_array.relative_position_index_hash[cur_valid_update_children_mask]
+            )
+
+            cur_to_update_parent_relative_position_index_hash = self.get_parent_relative_index_hash(
+                cur_to_update_children_relative_position_index_hash,
+                cur_to_update_parent_voxel_levels
+            )
+
+            cur_to_update_parent_root_voxel_hash = self.voxel_gaussian_array.root_voxel_hash[cur_valid_update_children_mask]
+
+            cur_to_update_combined_parent_combined_hash = self.get_combined_hash(
+                cur_to_update_parent_root_voxel_hash,
+                cur_to_update_parent_relative_position_index_hash
+            )
+
+            cur_to_update_parent_incies = torch.searchsorted(
+                self.voxel_gaussian_array.combined_hash,
+                cur_to_update_combined_parent_combined_hash
+            )
+
+            valid_parent_mask = (cur_to_update_parent_incies >= 0) & (cur_to_update_parent_incies < self.voxel_gaussian_array.combined_hash.shape[0])
+            if not valid_parent_mask.any():
+                break
+
+            cur_to_update_parent_incies = cur_to_update_parent_incies[valid_parent_mask]
+            tensor_debug_print("cur_to_update_parent_incies", cur_to_update_parent_incies)
+
+            parent_children_hashes = self.voxel_gaussian_array.children_hashes[cur_to_update_parent_incies]  # shape [N_parents, 8]
+
+            flat_children_hashes = parent_children_hashes.view(-1)
+            tensor_debug_print("flat_children_hashes", flat_children_hashes)
+
+            valid_flat_mask = flat_children_hashes != -1
+            tensor_debug_print("valid_flat_mask", valid_flat_mask)
+
+            flat_valid_hashes = flat_children_hashes[valid_flat_mask]
+            tensor_debug_print("flat_valid_hashes", flat_valid_hashes)
+
+            if flat_valid_hashes.numel() == 0:
+                break  # No children to aggregate
+
+            flat_child_indices = torch.searchsorted(
+                self.voxel_gaussian_array.combined_hash,
+                flat_valid_hashes
+            )
+
+            child_scalings = torch.exp(self._scaling[flat_child_indices])
+            child_features_dc = self._features_dc[flat_child_indices]
+            child_features_rest = self._features_rest[flat_child_indices]
+
+            num_parents = cur_to_update_parent_incies.shape[0]
+            parent_index_per_child_full = torch.arange(num_parents, device=flat_child_indices.device).repeat_interleave(8)
+            parent_index_per_child = parent_index_per_child_full[valid_flat_mask]
+
+            # === FIXED TENSOR SHAPES ===
+            scaling_sums = torch.zeros((num_parents, self._scaling.shape[1]), device=self._scaling.device)
+
+            dc_sums = torch.zeros(
+                (num_parents, self._features_dc.shape[1], self._features_dc.shape[2]),
+                device=self._features_dc.device
+            )
+
+            rest_sums = torch.zeros(
+                (num_parents, self._features_rest.shape[1], self._features_rest.shape[2]),
+                device=self._features_rest.device
+            )
+
+            count_children = torch.zeros((num_parents, 1), device=self._scaling.device)
+
+            scaling_sums.index_add_(0, parent_index_per_child, child_scalings)
+            dc_sums.index_add_(0, parent_index_per_child, child_features_dc)
+            rest_sums.index_add_(0, parent_index_per_child, child_features_rest)
+            count_children.index_add_(0, parent_index_per_child, torch.ones_like(parent_index_per_child, dtype=torch.float32).unsqueeze(1))
+
+            average_children_scaling = scaling_sums / count_children
+            average_children_dc = dc_sums / count_children.view(-1, 1, 1)
+            average_children_rest = rest_sums / count_children.view(-1, 1, 1)
+
+            parent_indices = cur_to_update_parent_incies
+            tensor_debug_print("parent_indices", parent_indices)
+
+            self._scaling[parent_indices] = torch.log(
+                torch.exp(self._scaling[parent_indices]) / 10 + average_children_scaling * 9 / 10
+            )
+
+            self._features_dc[parent_indices] = (
+                self._features_dc[parent_indices] / 10 + average_children_dc * 9 / 10
+            )
+
+            self._features_rest[parent_indices] = (
+                self._features_rest[parent_indices] / 10 + average_children_rest * 9 / 10
+            )
+
+            cur_update_children_mask = torch.zeros_like(cur_update_children_mask)
+            cur_update_children_mask[parent_indices] = True
+
+        logging.debug("---- update_lod_visible_parent_color_and_scale end ----")
+
+
     def voxelize_translation_and_scaling(self):
         exp_scaling = torch.exp(self._scaling)
         exp_scaling = exp_scaling.squeeze(1)  # Shape becomes [135041]
@@ -3461,6 +3581,8 @@ class GaussianModel:
         torch.cuda.empty_cache()
 
         print("number of gaussians after densify_and_prune: ", self._xyz.shape[0])
+
+        self.update_lod_visible_parent_color_and_scale()
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         # ??? local gradient may be very large/small, average gradient will more smooth.
