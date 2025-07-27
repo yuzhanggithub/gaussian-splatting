@@ -894,7 +894,7 @@ class GaussianModel:
         """
         Calculate the sphere radius at the voxel for the given query level.
         """
-        return 0.5 * self.get_voxel_length(query_level)
+        return 0.57 * self.get_voxel_length(query_level)
 
     def get_nearest_voxel_level(self, length, without_clamp=False):
         """
