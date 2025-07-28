@@ -894,7 +894,7 @@ class GaussianModel:
         """
         Calculate the sphere radius at the voxel for the given query level.
         """
-        return 0.57 * self.get_voxel_length(query_level)
+        return 0.6 * self.get_voxel_length(query_level)
 
     def get_nearest_voxel_level(self, length, without_clamp=False):
         """
@@ -2143,25 +2143,28 @@ class GaussianModel:
             )
 
             # Create a mask to check if the found indices actually match the required hashes
-            found_unique_required_in_existing_mask = (
-                found_unique_required_in_existing_indices
-                < existing_parent_combined_hash.size(0)
-            ) & (
-                existing_parent_combined_hash[found_unique_required_in_existing_indices]
-                == unique_required_parent_combined_hash
+            tensor_distribution_debug_print("existing_parent_combined_hash", existing_parent_combined_hash)
+            tensor_distribution_debug_print("found_unique_required_in_existing_indices", found_unique_required_in_existing_indices)
+            # Step 1: Mask out-of-bounds matches
+            valid_idx_mask = (
+                found_unique_required_in_existing_indices < existing_parent_combined_hash.size(0)
             )
 
-            # tensor_debug_print(
-            #     "found_unique_required_in_existing_mask",
-            #     found_unique_required_in_existing_mask,
-            # )
+            # Create a mask over all unique hashes (same length as `unique_required_parent_combined_hash`)
+            full_found_mask = torch.zeros_like(unique_required_parent_combined_hash, dtype=torch.bool)
 
-            # Find which children map to these existing parents
-            children_with_existing_parents_mask = (
-                found_unique_required_in_existing_mask[
-                    children_to_unique_required_indices
-                ]
+            # Only update entries that are valid
+            valid_indices = found_unique_required_in_existing_indices[valid_idx_mask]
+            valid_required_hashes = unique_required_parent_combined_hash[valid_idx_mask]
+
+            # For those, compare if actual match exists
+            full_found_mask[valid_idx_mask] = (
+                existing_parent_combined_hash[valid_indices] == valid_required_hashes
             )
+            found_unique_required_in_existing_mask = full_found_mask
+
+            # Now indexing is safe
+            children_with_existing_parents_mask = full_found_mask[children_to_unique_required_indices]
             children_with_existing_parents = children_indices[
                 children_with_existing_parents_mask
             ]
@@ -3040,7 +3043,7 @@ class GaussianModel:
         # )
 
         voxel_with_large_scaling_mask = torch.where(
-            current_scaling_to_original_scaling_ratios >= 1.25, True, False
+            current_scaling_to_original_scaling_ratios >= 1.35, True, False
         )
         # tensor_debug_print(
         #     "voxel_with_large_scaling_mask", voxel_with_large_scaling_mask

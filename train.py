@@ -105,7 +105,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         vind = viewpoint_indices.pop(rand_idx)
 
         # 如果达到调试起始点，启用调试模式
-        # Render
+        
         if (iteration - 1) == debug_from:
             pipe.debug = True
 
@@ -125,9 +125,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         Ll1 = l1_loss(image, gt_image)
         ssim_value = ssim(image, gt_image)
         loss_translation, loss_scaling = gaussians.loss_voxelize_translation_and_scaling()
-        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value) + 0.2 * loss_translation + 0.2 * loss_scaling
-        # if iteration % opt.densification_interval == 0:
-        #     print("loss is consisted of: ", Ll1, 1.0 - ssim_value, loss_translation, loss_scaling)
+        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value) + 0.02 * loss_translation + 0.02 * loss_scaling
+        if iteration % opt.densification_interval == 0:
+            print("loss is consisted of: ", Ll1, 1.0 - ssim_value, loss_translation, loss_scaling)
 
         # Depth regularization
         Ll1depth_pure = 0.0
