@@ -1655,6 +1655,31 @@ class GaussianModel:
                 os.remove(path)
 
 
+    
+    def print_visible_opacity_distribution(self):
+        """
+        Log histogram of visible opacities in bins [0.0,0.2), [0.2,0.4), ..., [0.8,1.0] in one line.
+        """
+        visible_opacity = self.get_opacity
+        if visible_opacity.numel() == 0:
+            logging.debug("No visible Gaussians in current batch.")
+            return
+
+        bin_edges = torch.linspace(0.0, 1.0, steps=6, device=visible_opacity.device)
+        counts = torch.histc(visible_opacity, bins=len(bin_edges) - 1, min=0.0, max=1.0)
+        total = counts.sum().item()
+
+        # Build one-line string like: "[0.0-0.2): 12.3%, [0.2-0.4): 45.6%, ..."
+        parts = []
+        for i, count in enumerate(counts):
+            low = bin_edges[i].item()
+            high = bin_edges[i + 1].item()
+            pct = (count.item() / total) * 100.0
+            closing = ')' if i < len(counts) - 1 else ']'
+            parts.append(f" {pct:5.2f}% ")
+
+        logging.debug("Visible opacity distribution: " + " ".join(parts))
+
     def print_summarize_voxel_hash_counts(
         self, grouped_root_voxel_hash_counts, num_bins=10
     ):
@@ -3098,6 +3123,15 @@ class GaussianModel:
         self._scaling[selected_pts_mask] = torch.log(
             exp_scaling[selected_pts_mask].unsqueeze(1) * 3 / 4
         )
+        visible_voxel_moved_mask = torch.logical_and(voxel_moved_mask, self.voxel_gaussian_array.lod_visible)
+
+        # Mainly copy the reset_opacity to reset the opacity for these gaussians?
+        # self._opacity[visible_voxel_moved_mask] = self._opacity[visible_voxel_moved_mask]/2
+        original_opacities = self.get_opacity.clone()
+        original_opacities[visible_voxel_moved_mask] = original_opacities[visible_voxel_moved_mask] / 3
+        opacities_new = self.inverse_opacity_activation(original_opacities)
+        optimizable_tensors = self.replace_tensor_to_optimizer(opacities_new, "opacity")
+        self._opacity = optimizable_tensors["opacity"]
 
         # TODO(yu zhang): lets assume the new-add the remaining is 1:3. Just a simple form
         selected_pts_new_add_scaling = exp_scaling[selected_pts_mask] / 4
@@ -3500,6 +3534,10 @@ class GaussianModel:
         # tensor_debug_print("loss_voxelize_scaling", loss_voxelize_scaling)
 
         return loss_voxelize_translation, loss_voxelize_scaling
+    
+    def loss_visible_opacity(self, eps: float = 1e-6) -> torch.Tensor:
+        p = self.get_visible_opacity.clamp(eps, 1 - eps)
+        return -(p * torch.log(p) + (1 - p) * torch.log1p(-p)).mean()
 
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
         """
