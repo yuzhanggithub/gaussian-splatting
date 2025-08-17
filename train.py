@@ -128,9 +128,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         loss_opacity = gaussians.loss_visible_opacity()
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value) + 0.02 * loss_translation + 0.02 * loss_scaling + 0 * 0.01 * loss_opacity
         if iteration % 10 == 0:
-            gaussians.print_visible_opacity_distribution()
+            gaussians.print_opacity_distribution()
         if iteration % opt.densification_interval == 0:
-            # gaussians.print_visible_opacity_distribution()
+            # gaussians.print_opacity_distribution()
             print("loss is consisted of: ", Ll1, 1.0 - ssim_value, 0.02 * loss_translation, 0.02 * loss_scaling, 0.01 * loss_opacity)
 
         # Depth regularization

@@ -33,6 +33,10 @@ import matplotlib.pyplot as plt
 from dataclasses import dataclass
 from typing import Optional
 
+
+from collections import Counter
+from collections import defaultdict
+
 PRINT_TENSOR_VALUES = False
 
 
@@ -126,6 +130,7 @@ class VoxelGaussianArray:
     voxel_based_translations: torch.Tensor  # Shape: (N, 3)
     voxel_based_scales: torch.Tensor  # Shape: (N,)
     color: torch.Tensor  # Shape: (N, C)
+    opacity: torch.Tensor
     parent_hashes: torch.Tensor
     children_hashes: torch.Tensor
     lod_pixel: torch.Tensor
@@ -147,6 +152,7 @@ class VoxelGaussianArray:
         self.color = torch.empty(
             (0, 3), dtype=torch.float32, device="cuda"
         )  # Assuming C=3
+        self.opacity = torch.empty(0, dtype=torch.float32, device="cuda")
         self.parent_hashes = torch.empty(0, dtype=torch.long, device="cuda")
         self.children_hashes = torch.empty((0, 8), dtype=torch.long, device="cuda")
         self.lod_pixel = torch.empty(0, dtype=torch.float32, device="cuda")
@@ -163,6 +169,7 @@ class VoxelGaussianArray:
         voxel_based_translations: torch.Tensor,
         voxel_based_scales: torch.Tensor,
         color: torch.Tensor,
+        opacity: torch.Tensor,
         parent_hashes: torch.Tensor,
         children_hashes: torch.Tensor,
         lod_pixel: torch.Tensor,
@@ -178,6 +185,7 @@ class VoxelGaussianArray:
         instance.voxel_based_translations = voxel_based_translations
         instance.voxel_based_scales = voxel_based_scales
         instance.color = color
+        instance.opacity = opacity
         instance.parent_hashes = parent_hashes
         instance.children_hashes = children_hashes
         instance.lod_pixel = lod_pixel
@@ -204,7 +212,10 @@ class VoxelGaussianArray:
         ), "Mismatch: combined_hash and voxel_based_scales have different sizes."
         assert num_size == self.color.size(
             0
-        ), "Mismatch: combined_hash and color have different sizes."
+        ), "Mismatch: combined_hash and opacity have different sizes."
+        assert num_size == self.opacity.size(
+            0
+        ), "Mismatch: combined_hash and opacity have different sizes."
         assert num_size == self.parent_hashes.size(
             0
         ), "Mismatch: combined_hash and parent_hash have different sizes."
@@ -229,6 +240,7 @@ class VoxelGaussianArray:
         assert self.voxel_based_translations.size(0) != 0
         assert self.voxel_based_scales.size(0) != 0
         assert self.color.size(0) != 0
+        assert self.opacity.size(0) != 0
         assert self.parent_hashes.size(0) != 0
         assert self.children_hashes.size(0) != 0
         assert self.lod_pixel.size(0) != 0
@@ -270,6 +282,7 @@ class VoxelGaussianArray:
             "voxel_based_translations",
             "voxel_based_scales",
             "color",
+            "opacity",
             "parent_hashes",
             "children_hashes",
             "lod_pixel",
@@ -601,6 +614,7 @@ def get_gaussian_array(gaussians: VoxelGaussianArray, sorted_order):
         voxel_based_translations=gaussians.voxel_based_translations[sorted_order],
         voxel_based_scales=gaussians.voxel_based_scales[sorted_order],
         color=gaussians.color[sorted_order],
+        opacity=gaussians.opacity[sorted_order],
         parent_hashes=gaussians.parent_hashes[sorted_order],
         children_hashes=gaussians.children_hashes[sorted_order],
         lod_pixel=gaussians.lod_pixel[sorted_order],
@@ -640,6 +654,7 @@ def cat_gaussian_array(
             [gaussians_0.voxel_based_scales, gaussians_1.voxel_based_scales], dim=0
         ),
         color=torch.cat([gaussians_0.color, gaussians_1.color], dim=0),
+        opacity=torch.cat([gaussians_0.opacity, gaussians_1.opacity], dim=0),
         parent_hashes=torch.cat(
             [gaussians_0.parent_hashes, gaussians_1.parent_hashes], dim=0
         ),
@@ -1503,7 +1518,7 @@ class GaussianModel:
 
         return counts
 
-    def create_unsorted_voxel_gaussian_array(self, raw_lengths, raw_translations):
+    def create_unsorted_voxel_gaussian_array(self, raw_lengths, raw_translations, raw_opacities):
         logging.debug("----------create_unsorted_voxel_gaussian_array start----------")
         array = VoxelGaussianArray()
         array.nearest_voxel_levels = self.get_nearest_voxel_level(raw_lengths)
@@ -1545,6 +1560,7 @@ class GaussianModel:
         num_gaussians = array.combined_hash.size(0)
 
         array.color = torch.full((num_gaussians, 3), 0, dtype=torch.long, device="cuda")
+        array.opacity = raw_opacities
         array.parent_hashes = torch.full(
             (num_gaussians,), -1, dtype=torch.long, device="cuda"
         )
@@ -1600,6 +1616,9 @@ class GaussianModel:
         array.color = self.voxel_gaussian_array.color[
             selected_pts_mask
         ].repeat_interleave(num_children_per_parent, dim=0)
+        array.opacity = self.voxel_gaussian_array.opacity[
+            selected_pts_mask
+        ]
         array.parent_hashes = parent_combined_hash.repeat_interleave(
             num_children_per_parent
         )
@@ -1655,8 +1674,8 @@ class GaussianModel:
                 os.remove(path)
 
 
-    
-    def print_visible_opacity_distribution(self):
+        
+    def print_opacity_distribution(self):
         """
         Log histogram of visible opacities in bins [0.0,0.2), [0.2,0.4), ..., [0.8,1.0] in one line.
         """
@@ -1669,16 +1688,16 @@ class GaussianModel:
         counts = torch.histc(visible_opacity, bins=len(bin_edges) - 1, min=0.0, max=1.0)
         total = counts.sum().item()
 
-        # Build one-line string like: "[0.0-0.2): 12.3%, [0.2-0.4): 45.6%, ..."
-        parts = []
-        for i, count in enumerate(counts):
-            low = bin_edges[i].item()
-            high = bin_edges[i + 1].item()
-            pct = (count.item() / total) * 100.0
-            closing = ')' if i < len(counts) - 1 else ']'
-            parts.append(f" {pct:5.2f}% ")
+        # Collect ratios and counts separately
+        ratios = [f"{(c.item() / total) * 100.0:5.2f}%" if total > 0 else " 0.00%" for c in counts]
+        numbers = [str(int(c.item())) for c in counts]
 
-        logging.debug("Visible opacity distribution: " + " ".join(parts))
+        # Print them in two groups plus the total
+        logging.debug(
+            "Opacity: r=" + ", ".join(ratios) +
+            " | c=" + ", ".join(numbers) +
+            f" | t={int(total)}"
+    )
 
     def print_summarize_voxel_hash_counts(
         self, grouped_root_voxel_hash_counts, num_bins=10
@@ -1763,7 +1782,7 @@ class GaussianModel:
         )
 
         opacities = self.inverse_opacity_activation(
-            0.1 * torch.ones((num_of_gaussians, 1), dtype=torch.float, device="cuda")
+            new_voxel_gaussian_array.opacity
         )
         new_opacities = nn.Parameter(opacities.requires_grad_(True))
 
@@ -1870,121 +1889,6 @@ class GaussianModel:
 
         return unique_gaussians
 
-    def sort_and_merge_voxels(
-        self, gaussians: VoxelGaussianArray
-    ) -> VoxelGaussianArray:
-        """
-        Sorts voxel data based on composite keys and merges Gaussians with the same hash by averaging their properties,
-        including color as floating-point numbers.
-
-        Args:
-            gaussians (VoxelGaussianArray): The input GaussianArray to be sorted and merged.
-
-        Returns:
-            VoxelGaussianArray: A new GaussianArray with unique combined_hash values and averaged properties.
-        """
-        # Ensure the GaussianArray is valid
-        gaussians.assert_not_empty()
-        gaussians.assert_same_dimension()
-
-        # Sort based on the combined_hash
-        sorted_combined_hash, sorted_order = torch.sort(gaussians.combined_hash)
-        sorted_gaussians = get_gaussian_array(
-            gaussians, sorted_order
-        )  # Assuming VoxelGaussianArray supports advanced indexing
-
-        # Identify unique combined_hash values and their start indices
-        unique_combined_hash, unique_indices = torch.unique(
-            sorted_combined_hash,
-            sorted=True,
-            return_inverse=False,
-            return_counts=False,
-            return_index=True,
-        )
-
-        # Compute counts of each unique combined_hash
-        counts = torch.diff(
-            torch.cat(
-                [
-                    unique_indices,
-                    torch.tensor(
-                        [sorted_gaussians.combined_hash.size(0)],
-                        device=gaussians.combined_hash.device,
-                    ),
-                ]
-            )
-        )
-
-        # Number of unique Gaussians
-        num_unique = unique_combined_hash.size(0)
-
-        # Initialize tensors to hold averaged properties
-        C = gaussians.color.size(
-            1
-        )  # Number of color channels (e.g., RGB or SH coefficients)
-        averaged_gaussians = VoxelGaussianArray(
-            combined_hash=unique_combined_hash.clone(),
-            root_voxel_hash=gaussians.root_voxel_hash[unique_indices].clone(),
-            relative_position_index_hash=gaussians.relative_position_index_hash[
-                unique_indices
-            ].clone(),
-            nearest_voxel_levels=gaussians.nearest_voxel_levels[unique_indices].clone(),
-            voxel_based_translations=torch.zeros_like(
-                gaussians.voxel_based_translations[unique_indices]
-            ),
-            voxel_based_scales=torch.zeros_like(
-                gaussians.voxel_based_scales[unique_indices]
-            ),
-            color=torch.zeros(
-                (num_unique, C), dtype=gaussians.color.dtype, device="cuda"
-            ),
-            parent_hash=gaussians.parent_hashes[unique_indices].clone(),
-            children_hashes=gaussians.children_hashes[unique_indices].clone(),
-        )
-
-        # Prepare indices for scatter operations
-        # Repeat unique_indices according to counts to align with sorted_gaussians
-        repeat_unique_indices = unique_indices.repeat_interleave(counts)
-
-        # Ensure repeat_unique_indices is of type long for scatter operations
-        repeat_unique_indices = repeat_unique_indices.to(torch.long)
-
-        summed_translations = torch.zeros_like(
-            averaged_gaussians.voxel_based_translations, dtype=torch.float32
-        )
-        summed_scales = torch.zeros_like(
-            averaged_gaussians.voxel_based_scales, dtype=torch.float32
-        )
-
-        # Scatter add translations and scales
-        summed_translations.scatter_add_(
-            0,
-            repeat_unique_indices.unsqueeze(1).expand(-1, 3),
-            sorted_gaussians.voxel_based_translations,
-        )
-        summed_scales.scatter_add_(
-            0,
-            repeat_unique_indices.unsqueeze(1).expand(-1, 1),
-            sorted_gaussians.voxel_based_scales.unsqueeze(1),
-        )
-
-        # Compute averages
-        counts_float = counts.float().unsqueeze(1)  # Shape: (num_unique, 1)
-        averaged_gaussians.voxel_based_translations = summed_translations / counts_float
-        averaged_gaussians.voxel_based_scales = (
-            summed_scales.squeeze(1) / counts.float()
-        )
-
-        # Average color (floating-point)
-        # Assuming color is of shape (N, C) and is floating-point
-        summed_colors = torch.zeros((num_unique, C), dtype=torch.float32, device="cuda")
-        summed_colors.scatter_add_(
-            0, repeat_unique_indices.unsqueeze(1).expand(-1, C), sorted_gaussians.color
-        )
-        averaged_colors = summed_colors / counts_float
-        averaged_gaussians.color = averaged_colors
-
-        return averaged_gaussians
 
     def get_mask_for_gaussians_descendants(
         self, gaussians: VoxelGaussianArray, indices_to_remove: torch.Tensor
@@ -2288,6 +2192,10 @@ class GaussianModel:
                     (num_new_parents, self.voxel_gaussian_array.color.size(1)),
                     device=children_without_existing_parents.device,
                 )
+                sum_opacity = torch.zeros(
+                    (num_new_parents,), device=children_without_existing_parents.device
+                )
+                
 
                 # Aggregate translations
                 sum_translations.index_add_(
@@ -2316,6 +2224,15 @@ class GaussianModel:
                     ].float(),
                 )
 
+                # Aggregate scales
+                sum_opacity.index_add_(
+                    0,
+                    children_to_unique_new_indices,
+                    self.voxel_gaussian_array.opacity[
+                        children_without_existing_parents
+                    ],
+                )
+
                 # Compute averages
                 counts_new_parents = (
                     torch.bincount(
@@ -2327,6 +2244,7 @@ class GaussianModel:
                 avg_translations = sum_translations / counts_new_parents
                 avg_scales = (sum_scales / counts_new_parents.squeeze())[..., None]
                 avg_colors = (sum_colors / counts_new_parents).round().long()
+                avg_opacity = (sum_opacity / counts_new_parents.squeeze())[..., None]
 
                 # tensor_debug_print("avg_translations", avg_translations)
                 # tensor_debug_print("avg_scales", avg_scales)
@@ -2354,6 +2272,7 @@ class GaussianModel:
                     voxel_based_translations=avg_translations,
                     voxel_based_scales=avg_scales,
                     color=avg_colors,
+                    opacity=avg_opacity,
                     parent_hashes=torch.full(
                         (num_new_parents,),
                         -1,
@@ -2482,7 +2401,7 @@ class GaussianModel:
 
         # 初始化每个点的不透明度为0.1（通过inverse_sigmoid转换）
         opacities = self.inverse_opacity_activation(
-            0.1 * torch.ones((num_of_gaussians, 1), dtype=torch.float, device="cuda")
+            self.voxel_gaussian_array.opacity
         )
 
         # 初始化存储球谐系数的张量，每个颜色通道有(max_sh_degree + 1) ** 2个球谐系数
@@ -2546,8 +2465,9 @@ class GaussianModel:
 
         # Set the voxel based scales
         dist = torch.sqrt(dist2)
+        raw_opacity= 0.1 * torch.ones((dist.size(0), 1), dtype=torch.float, device="cuda")
         self.voxel_gaussian_array = self.create_unsorted_voxel_gaussian_array(
-            2 * dist, fused_translation
+            2 * dist, fused_translation, raw_opacity
         )
         self.voxel_gaussian_array.color = fused_color
 
@@ -3082,11 +3002,25 @@ class GaussianModel:
         # TODO(yu zhang): let's divided by 2 now. Maybe 4 is better.
 
         diff_translation = self._xyz - original_voxel_based_translation
-        diff_translation_voxel_length = original_voxel_length / 2
+        diff_translation_voxel_length = original_voxel_length / 1
         diff_translation_voxel_length = diff_translation_voxel_length[:, None]
         diff_translation_voxel_index = torch.round(
             diff_translation / diff_translation_voxel_length
         ).long()
+        
+        # Compute L2 norm for each index
+        moved_norms = [
+            round(torch.tensor(t, dtype=torch.float32).norm().item(), 2)
+            for t in diff_translation_voxel_index.tolist()
+        ]
+
+        # Count occurrences by norm
+        norm_distribution = Counter(moved_norms)
+
+        # Log in one line
+        logging.debug("Distribution of diff_translation_voxel_index norms: " +
+                    ", ".join(f"{norm}: {count}" for norm, count in sorted(norm_distribution.items())))
+        
         diff_translation_voxel_index = torch.clamp(
             diff_translation_voxel_index, min=-1, max=1
         )
@@ -3128,7 +3062,10 @@ class GaussianModel:
         # Mainly copy the reset_opacity to reset the opacity for these gaussians?
         # self._opacity[visible_voxel_moved_mask] = self._opacity[visible_voxel_moved_mask]/2
         original_opacities = self.get_opacity.clone()
-        original_opacities[visible_voxel_moved_mask] = original_opacities[visible_voxel_moved_mask] / 3
+        original_opacities[visible_voxel_moved_mask] = torch.clamp(
+            original_opacities[visible_voxel_moved_mask] - 0.05,
+            min=0.01
+        )
         opacities_new = self.inverse_opacity_activation(original_opacities)
         optimizable_tensors = self.replace_tensor_to_optimizer(opacities_new, "opacity")
         self._opacity = optimizable_tensors["opacity"]
@@ -3139,6 +3076,7 @@ class GaussianModel:
         selected_pts_new_add_levels = original_voxel_nearest_level[selected_pts_mask]
         selected_pts_new_add_features_dc = self._features_dc[selected_pts_mask]
         selected_pts_new_add_features_rest = self._features_rest[selected_pts_mask]
+        selected_pts_new_add_raw_opacity = self.get_opacity[selected_pts_mask]
         # tensor_debug_print(
         #     "original_voxel_based_translation[selected_pts_mask]",
         #     original_voxel_based_translation[selected_pts_mask],
@@ -3224,6 +3162,16 @@ class GaussianModel:
             + selected_pts_new_add_features_rest[existing_mask] / 4
         )
 
+        existing_original_opacities = self.get_opacity.clone()
+        existing_original_opacities[existing_indices] = torch.clamp(
+            original_opacities[existing_indices] + 0.25,
+            max=0.99
+        )
+        opacities_new = self.inverse_opacity_activation(original_opacities)
+        optimizable_tensors = self.replace_tensor_to_optimizer(opacities_new, "opacity")
+        self._opacity = optimizable_tensors["opacity"]
+
+
         # Get unique new_add_mask
         new_add_mask = ~existing_mask
         logging.debug(f"new_add_mask, true {new_add_mask.sum().item()}")
@@ -3241,6 +3189,7 @@ class GaussianModel:
         new_add_voxel_gaussian_array = self.create_unsorted_voxel_gaussian_array(
             selected_pts_new_add_voxel_length[new_add_mask],
             selected_pts_new_add_voxel_based_translation[new_add_mask],
+            selected_pts_new_add_raw_opacity[new_add_mask]
         )
         new_add_tensor_dict = self.create_new_tensor_dict_from_voxel_gaussian_array(
             new_add_voxel_gaussian_array
@@ -3253,6 +3202,7 @@ class GaussianModel:
 
         new_add_tensor_dict["f_dc"] = selected_pts_new_add_features_dc[new_add_mask]
         new_add_tensor_dict["f_rest"] = selected_pts_new_add_features_rest[new_add_mask]
+
 
         # tensor_debug_print(
         #     "new_add_tensor_dict[scaling]", new_add_tensor_dict["scaling"]
@@ -3424,6 +3374,7 @@ class GaussianModel:
             child_scalings = torch.exp(self._scaling[flat_child_indices])
             child_features_dc = self._features_dc[flat_child_indices]
             child_features_rest = self._features_rest[flat_child_indices]
+            child_opacities = self.get_opacity[flat_child_indices]
 
             num_parents = cur_to_update_parent_incies.shape[0]
             parent_index_per_child_full = torch.arange(num_parents, device=flat_child_indices.device).repeat_interleave(8)
@@ -3442,16 +3393,20 @@ class GaussianModel:
                 device=self._features_rest.device
             )
 
+            opacities_sums = torch.zeros((num_parents, self._scaling.shape[1]), device=self._scaling.device)
+
             count_children = torch.zeros((num_parents, 1), device=self._scaling.device)
 
             scaling_sums.index_add_(0, parent_index_per_child, child_scalings)
             dc_sums.index_add_(0, parent_index_per_child, child_features_dc)
             rest_sums.index_add_(0, parent_index_per_child, child_features_rest)
+            opacities_sums.index_add_(0, parent_index_per_child, child_opacities)
             count_children.index_add_(0, parent_index_per_child, torch.ones_like(parent_index_per_child, dtype=torch.float32).unsqueeze(1))
 
             average_children_scaling = scaling_sums / count_children
             average_children_dc = dc_sums / count_children.view(-1, 1, 1)
             average_children_rest = rest_sums / count_children.view(-1, 1, 1)
+            average_children_opacities = opacities_sums / count_children
 
             parent_indices = cur_to_update_parent_incies
             tensor_debug_print("parent_indices", parent_indices)
@@ -3467,6 +3422,13 @@ class GaussianModel:
             self._features_rest[parent_indices] = (
                 self._features_rest[parent_indices] / 10 + average_children_rest * 9 / 10
             )
+
+            #folow reset_opacity
+            original_opacities = self.get_opacity.clone()
+            original_opacities[parent_indices] = average_children_opacities
+            opacities_new = self.inverse_opacity_activation(original_opacities)
+            optimizable_tensors = self.replace_tensor_to_optimizer(opacities_new, "opacity")
+            self._opacity = optimizable_tensors["opacity"]
 
             cur_update_children_mask = torch.zeros_like(cur_update_children_mask)
             cur_update_children_mask[parent_indices] = True
@@ -3557,6 +3519,9 @@ class GaussianModel:
         tensor_distribution_debug_print("self.denom", self.denom)
         grads[grads.isnan()] = 0.0
 
+        # Copy the opacity back to the voxel array
+        self.voxel_gaussian_array.opacity=self.get_opacity
+
         # 根据梯度和尺寸阈值进行克隆或分割操作
 
 
@@ -3568,6 +3533,8 @@ class GaussianModel:
         self.get_duplicate_voxel_mask()
 
         self.densify_and_split(grads, max_grad, extent)
+
+        self.voxel_gaussian_array.opacity=self.get_opacity
 
         logging.debug(f"after densify_and_split")
         self.get_duplicate_voxel_mask()
@@ -3633,6 +3600,7 @@ class GaussianModel:
         print("number of gaussians after densify_and_prune: ", self._xyz.shape[0])
 
         self.update_lod_visible_parent_color_and_scale()
+        self.voxel_gaussian_array.opacity=self.get_opacity
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         # ??? local gradient may be very large/small, average gradient will more smooth.
