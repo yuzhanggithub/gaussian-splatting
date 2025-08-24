@@ -125,13 +125,14 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         Ll1 = l1_loss(image, gt_image)
         ssim_value = ssim(image, gt_image)
         loss_translation, loss_scaling = gaussians.loss_voxelize_translation_and_scaling()
+        loss_middle_loss = gaussians.loss_shell_regularizer()
         loss_opacity = gaussians.loss_visible_opacity()
-        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value) + 0.02 * loss_translation + 0.02 * loss_scaling + 0 * 0.01 * loss_opacity
+        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value) + 0.02 * loss_translation + 0.02 * loss_scaling + 0 * 0.01 * loss_opacity + 0.1 * loss_middle_loss
         if iteration % 10 == 0:
             gaussians.print_opacity_distribution()
         if iteration % opt.densification_interval == 0:
             # gaussians.print_opacity_distribution()
-            print("loss is consisted of: ", Ll1, 1.0 - ssim_value, 0.02 * loss_translation, 0.02 * loss_scaling, 0.01 * loss_opacity)
+            print("loss is consisted of: ", Ll1, 1.0 - ssim_value, 0.02 * loss_translation, 0.02 * loss_scaling, 0.01 * loss_opacity, 0.1 * loss_middle_loss)
 
         # Depth regularization
         Ll1depth_pure = 0.0

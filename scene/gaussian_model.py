@@ -382,6 +382,81 @@ class VoxelGaussianArray:
                         int(r), int(g), int(b)
                     ))
 
+    def save_lod_visible_per_level_plys(self, debug_output_path):
+        """
+        Save separate PLY files per voxel level for points where LOD mask is True.
+        Points with children are brighter; points without are darker.
+        """
+        os.makedirs(debug_output_path, exist_ok=True)
+
+        # Ensure boolean CPU numpy mask
+        lod_mask = self.lod_visible.bool().squeeze()
+        lod_mask_np = lod_mask.detach().cpu().numpy().astype(bool)
+
+        if lod_mask_np.size == 0 or not np.any(lod_mask_np):
+            print("No visible points in LOD mask; nothing to write.")
+            return
+
+        # Slice everything with the same mask
+        positions = self.voxel_based_translations[lod_mask].detach().cpu().numpy()
+        levels = self.nearest_voxel_levels[lod_mask].detach().cpu().numpy()
+        children_counts = (self.children_hashes != -1).sum(dim=1)[lod_mask].detach().cpu().numpy()
+
+        unique_levels = np.unique(levels)
+        if unique_levels.size == 0:
+            print("No levels present in visible subset; nothing to write.")
+            return
+
+        cmap = plt.get_cmap('plasma')
+        level_max = unique_levels.max() if unique_levels.max() != 0 else 1  # avoid /0
+
+        for level in unique_levels:
+            mask = levels == level
+            if not np.any(mask):
+                continue
+
+            positions_level = positions[mask]
+            children_level = children_counts[mask]
+
+            normalized_level = float(level) / float(level_max)
+            r_base, g_base, b_base, _ = cmap(normalized_level)
+            r_base = int(r_base * 255); g_base = int(g_base * 255); b_base = int(b_base * 255)
+
+            output_path = os.path.join(debug_output_path, f'lod_visible_level_{int(level)}.ply')
+            if os.path.exists(output_path):
+                os.remove(output_path)
+
+            num_points = positions_level.shape[0]
+            print(f"Saving {num_points} points to {output_path}")
+
+            with open(output_path, 'w') as f:
+                f.write("ply\n")
+                f.write("format ascii 1.0\n")
+                f.write(f"element vertex {num_points}\n")
+                f.write("property float x\n")
+                f.write("property float y\n")
+                f.write("property float z\n")
+                f.write("property uchar red\n")
+                f.write("property uchar green\n")
+                f.write("property uchar blue\n")
+                f.write("end_header\n")
+
+                contrast_shift = 60
+                for pos, child_count in zip(positions_level, children_level):
+                    if child_count > 0:
+                        r = np.clip(r_base + contrast_shift, 0, 255)
+                        g = np.clip(g_base + contrast_shift, 0, 255)
+                        b = np.clip(b_base + contrast_shift, 0, 255)
+                    else:
+                        r = np.clip(r_base - contrast_shift, 0, 255)
+                        g = np.clip(g_base - contrast_shift, 0, 255)
+                        b = np.clip(b_base - contrast_shift, 0, 255)
+
+                    f.write("{:.6f} {:.6f} {:.6f} {} {} {}\n".format(
+                        float(pos[0]), float(pos[1]), float(pos[2]),
+                        int(r), int(g), int(b)
+                    ))
+
 
     def count_and_save_children(self, debug_output_path, print_to_console=False) -> None:
         """
@@ -3237,6 +3312,7 @@ class GaussianModel:
 
         self.voxel_gaussian_array.count_and_save_children(self.debug_output_path)
         self.voxel_gaussian_array.save_per_level_plys(self.debug_output_path)
+        self.voxel_gaussian_array.save_lod_visible_per_level_plys(self.debug_output_path)
 
         logging.debug("----- densify_and_split complete ----------")
 
@@ -3496,6 +3572,107 @@ class GaussianModel:
         # tensor_debug_print("loss_voxelize_scaling", loss_voxelize_scaling)
 
         return loss_voxelize_translation, loss_voxelize_scaling
+        
+    def loss_shell_regularizer(self, neighbor_min: int = 5):
+        """
+        简版‘内部体素’损失：
+        - 对每个体素，统计 6 个轴向邻居（同层）的命中数（0..6）
+        - 返回 邻居数≥neighbor_min 的体素占比 作为 loss（数值越大越‘实心’）
+        约定/依赖：
+        - voxel_based_translations : (N,3) float
+        - voxel_based_scales       : (N,) 或 (N,3) float（表示半边长 half-size）
+        - nearest_voxel_levels     : (N,) int64
+        - combined_hash            : (N,) int64（已升序、唯一）
+        - hashing: get_relative_position_index_hash / get_root_voxel_index / get_voxel_index_as_hash / get_combined_hash
+        """
+        translations = self.voxel_gaussian_array.voxel_based_translations
+        if translations.numel() == 0:
+            return torch.zeros((), device=self.voxel_gaussian_array.combined_hash.device, dtype=torch.float32)
+
+        device = translations.device
+        ftype  = translations.dtype
+        N      = translations.shape[0]
+        assert translations.shape[1] == 3, f"translations must be (N,3), got {tuple(translations.shape)}"
+
+        # --- 将 scales 规范为 (N,3)，并注意：scale 为半边长 -> 邻居中心距 = 2 * scale ---
+        scales = self.voxel_gaussian_array.voxel_based_scales
+        if scales.dim() == 1:
+            if scales.shape[0] == N:
+                step = scales.view(N,1).expand(-1,3)
+            elif scales.shape[0] == 1:
+                step = scales.view(1,1).expand(N,3)
+            else:
+                raise AssertionError(f"voxel_based_scales length {scales.shape[0]} != N ({N}) and not scalar")
+        elif scales.dim() == 2:
+            S0, S1 = scales.shape
+            assert S0 == N and S1 in (1,3), f"voxel_based_scales shape {tuple(scales.shape)} invalid"
+            step = scales.expand(-1,3) if S1 == 1 else scales
+        else:
+            raise AssertionError(f"voxel_based_scales dim must be 1 or 2, got {scales.dim()}")
+        neighbor_step = (step.to(device=device, dtype=ftype) * 2.0)  # 半边长 -> 中心间距
+        assert neighbor_step.shape == (N,3)
+
+        # --- 6 个轴向方向（建议保持 ±1；不要再把这里改成 2）---
+        unit_offsets = torch.tensor(
+            [[ 1, 0, 0], [-1, 0, 0],
+            [ 0, 1, 0], [ 0,-1, 0],
+            [ 0, 0, 1], [ 0, 0,-1]],
+            device=device, dtype=ftype
+        )
+
+        keys_sorted = self.voxel_gaussian_array.combined_hash          # (N,) int64, sorted+unique
+        levels      = self.voxel_gaussian_array.nearest_voxel_levels   # (N,) int64
+        assert keys_sorted.dtype == torch.int64 and levels.dtype == torch.int64
+
+        neighbor_hit_count = torch.zeros(N, device=device, dtype=torch.int32)
+        direction_hit_count = torch.zeros(6, device=device, dtype=torch.long)
+
+        arange_N = torch.arange(N, device=device, dtype=torch.long)
+
+        # 小工具：安全 membership（避免 OOB）
+        def _membership(qhash: torch.Tensor):
+            pos   = torch.searchsorted(keys_sorted, qhash)
+            valid = pos < keys_sorted.numel()
+            hit   = torch.zeros_like(valid, dtype=torch.bool)
+            hit[valid] = (keys_sorted[pos[valid]] == qhash[valid])
+            return hit, pos
+
+        # 按方向逐次处理（低内存）
+        for k in range(6):
+            neighbor_positions = translations + neighbor_step * unit_offsets[k].view(1,3)  # (N,3)
+
+            rel_hash  = self.get_relative_position_index_hash(levels, neighbor_positions)
+            root_idx  = self.get_root_voxel_index(neighbor_positions)
+            root_hash = self.get_voxel_index_as_hash(root_idx)
+            nbr_hash  = self.get_combined_hash(root_hash, rel_hash)
+
+            hit, pos = _membership(nbr_hash)
+
+            neighbor_hit_count.index_add_(0, arange_N, hit.to(neighbor_hit_count.dtype))  # 每命中一次 +1
+            direction_hit_count[k] += hit.sum()
+
+        # 直方图（0..6）、内部比例（>=neighbor_min）
+        hist = torch.bincount(neighbor_hit_count.clamp(min=0, max=6), minlength=7)  # (7,)
+        internal_mask  = (neighbor_hit_count >= int(neighbor_min))
+        internal_ratio = internal_mask.float().mean()  # 作为 Loss（越大越“实心”）
+
+        # 诊断日志
+        with torch.no_grad():
+            dir_rate = (direction_hit_count.float() / float(N)).tolist()
+            logging.debug(
+                "[internal_ratio] N=%d | loss=%.6f | dir_hit_rate +x/-x/+y/-y/+z/-z = %s",
+                N, internal_ratio.item(), ", ".join(f"{r:.3f}" for r in dir_rate)
+            )
+            logging.debug(
+                "[internal_ratio] neighbor_count_hist %s",
+                ", ".join(f"{i}:{int(c)} ({(c.item()/N):.3f})" for i, c in enumerate(hist))
+            )
+
+        return internal_ratio
+
+
+
+
     
     def loss_visible_opacity(self, eps: float = 1e-6) -> torch.Tensor:
         p = self.get_visible_opacity.clamp(eps, 1 - eps)
