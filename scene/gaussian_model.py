@@ -213,9 +213,10 @@ class VoxelGaussianArray:
         assert num_size == self.color.size(
             0
         ), "Mismatch: combined_hash and opacity have different sizes."
-        assert num_size == self.opacity.size(
-            0
-        ), "Mismatch: combined_hash and opacity have different sizes."
+        assert num_size == self.opacity.size(0), (
+            f"Mismatch: combined_hash size={num_size}, "
+            f"opacity size={self.opacity.size(0)}"
+        )
         assert num_size == self.parent_hashes.size(
             0
         ), "Mismatch: combined_hash and parent_hash have different sizes."
@@ -1658,79 +1659,67 @@ class GaussianModel:
 
     def create_unsorted_voxel_gaussian_array_children_only(self, selected_pts_mask):
         num_parents = selected_pts_mask.sum()
-        num_children_per_parent = 8
+        num_children_per_parent = 4
         num_gaussians = num_parents * num_children_per_parent
 
         array = VoxelGaussianArray()
 
-        # Select parent attributes
-        parent_nearest_voxel_levels = self.voxel_gaussian_array.nearest_voxel_levels[
-            selected_pts_mask
-        ]
-        parent_relative_position_index_hash = (
-            self.voxel_gaussian_array.relative_position_index_hash[selected_pts_mask]
-        )
-        parent_root_voxel_hash = self.voxel_gaussian_array.root_voxel_hash[
-            selected_pts_mask
-        ]
-        parent_combined_hash = self.voxel_gaussian_array.combined_hash[
-            selected_pts_mask
-        ]
-        parent_voxel_scales = self.get_scaling[selected_pts_mask]
+        # ----- select parent attributes -----
+        parent_nearest_voxel_levels = self.voxel_gaussian_array.nearest_voxel_levels[selected_pts_mask]
+        parent_relative_position_index_hash = self.voxel_gaussian_array.relative_position_index_hash[selected_pts_mask]
+        parent_root_voxel_hash = self.voxel_gaussian_array.root_voxel_hash[selected_pts_mask]
+        parent_combined_hash = self.voxel_gaussian_array.combined_hash[selected_pts_mask]
+        parent_voxel_scales = self.voxel_gaussian_array.voxel_based_scales[selected_pts_mask]
 
-        # Expand attributes for children (repeat each parent’s attribute 8 times)
-        array.nearest_voxel_levels = (
-            parent_nearest_voxel_levels.repeat_interleave(num_children_per_parent) + 1
+        # ----- expand attributes for children (repeat per chosen K) -----
+        array.nearest_voxel_levels = parent_nearest_voxel_levels.repeat_interleave(num_children_per_parent) + 1
+        array.voxel_based_scales = (
+            (parent_voxel_scales / 2)
+            .repeat_interleave(num_children_per_parent)
+            .unsqueeze(1)  # -> [num_gaussians, 1]
         )
-        array.voxel_based_scales = (parent_voxel_scales / 2).repeat_interleave(
-            num_children_per_parent
-        )
-        array.root_voxel_hash = parent_root_voxel_hash.repeat_interleave(
-            num_children_per_parent
-        )
-        array.color = self.voxel_gaussian_array.color[
-            selected_pts_mask
-        ].repeat_interleave(num_children_per_parent, dim=0)
-        array.opacity = self.voxel_gaussian_array.opacity[
-            selected_pts_mask
-        ]
-        array.parent_hashes = parent_combined_hash.repeat_interleave(
-            num_children_per_parent
-        )
+        array.root_voxel_hash = parent_root_voxel_hash.repeat_interleave(num_children_per_parent)
+        array.color = self.voxel_gaussian_array.color[selected_pts_mask].repeat_interleave(num_children_per_parent, dim=0)
+        array.opacity = self.voxel_gaussian_array.opacity[selected_pts_mask].repeat_interleave(num_children_per_parent, dim=0)
+        array.parent_hashes = parent_combined_hash.repeat_interleave(num_children_per_parent)
 
-        # Generate children relative position index hashes and flatten them
-        children_relative_position_index_hash = (
-            self.generate_children_relative_position_index(
-                parent_relative_position_index_hash, parent_nearest_voxel_levels
-            ).view(-1)
-        )  # Flatten to (num_gaussians,)
+        # ----- generate 8 children per parent, then select K and flatten -----
+        child_idx_all = self.generate_children_relative_position_index(
+            parent_relative_position_index_hash, parent_nearest_voxel_levels
+        )
+        # Ensure shape [num_parents, 8]
+        if child_idx_all.dim() == 1:
+            child_idx_all = child_idx_all.view(num_parents, -1)
+        else:
+            child_idx_all = child_idx_all.view(num_parents, 8)
+
+        assert child_idx_all.size(0) == num_parents and child_idx_all.size(1) >= num_children_per_parent, \
+            f"child_idx_all has shape {tuple(child_idx_all.shape)}, expected ({num_parents}, >= {num_children_per_parent})"
+
+        # Strategy: pick the first K children per parent (or customize a selection policy here)
+        child_idx = child_idx_all[:, :num_children_per_parent]           # [num_parents, K]
+        children_relative_position_index_hash = child_idx.reshape(-1)    # [num_gaussians]
 
         array.relative_position_index_hash = children_relative_position_index_hash
-        array.combined_hash = self.get_combined_hash(
-            array.root_voxel_hash, array.relative_position_index_hash
-        )
+        array.combined_hash = self.get_combined_hash(array.root_voxel_hash, array.relative_position_index_hash)
 
-        # Initialize children hashes to -1
-        array.children_hashes = torch.full(
-            (num_gaussians, 8), -1, dtype=torch.long, device="cuda"
-        )
+        # ----- children’s own children (next level) placeholder -----
+        array.children_hashes = torch.full((num_gaussians, 8), -1, dtype=torch.long, device="cuda")
 
-        # Initialize LoD attributes
-        array.lod_pixel = torch.zeros(
-            (num_gaussians,), dtype=torch.float32, device="cuda"
-        )
-        array.lod_visible = torch.zeros(
-            (num_gaussians,), dtype=torch.bool, device="cuda"
-        )
-        array.lod_visible_counter = torch.full(
-            (num_gaussians,), 0, dtype=torch.long, device="cuda"
-        )
+        # ----- LoD attributes -----
+        array.lod_pixel = torch.zeros((num_gaussians,), dtype=torch.float32, device="cuda")
+        array.lod_visible = torch.zeros((num_gaussians,), dtype=torch.bool, device="cuda")
+        array.lod_visible_counter = torch.full((num_gaussians,), 0, dtype=torch.long, device="cuda")
 
-        # Compute voxel-based translations
+        # ----- translations -----
         array.voxel_based_translations = self.get_voxel_center(array.combined_hash)
 
+        # Final sanity check
+        assert array.relative_position_index_hash.numel() == num_gaussians, \
+            f"children idx len {array.relative_position_index_hash.numel()} != num_gaussians {num_gaussians}"
+
         return array
-    
+
     def set_debug_output_path(self, debug_output_path):
         logging.error(f"debug_output_path: {debug_output_path}")
         self.debug_output_path = debug_output_path
@@ -2977,7 +2966,7 @@ class GaussianModel:
 
         logging.debug("----- densification_postfix ----------")
 
-        num_children_per_parent = 8  # Each parent spawns 8 children
+        num_children_per_parent = 4
 
         new_xyz = self._xyz[selected_pts_mask].repeat_interleave(
             num_children_per_parent, dim=0
@@ -3019,6 +3008,9 @@ class GaussianModel:
             "scaling": new_scaling,
             "rotation": new_rotation,
         }
+
+        logging.debug(f"array.voxel_based_scales.size: {new_voxel_array.voxel_based_scales.size()}")
+        logging.debug(f"self.voxel_gaussian_array.voxel_based_scales.size: {self.voxel_gaussian_array.voxel_based_scales.size()}")
 
         self.cat_voxel_gaussian_array_and_tensors(new_voxel_array, tensor_dict)
         self.voxel_gaussian_array.assert_is_valid()
@@ -3311,8 +3303,6 @@ class GaussianModel:
         self._scaling.data.copy_(torch.log(self.voxel_gaussian_array.voxel_based_scales))
 
         self.voxel_gaussian_array.count_and_save_children(self.debug_output_path)
-        self.voxel_gaussian_array.save_per_level_plys(self.debug_output_path)
-        self.voxel_gaussian_array.save_lod_visible_per_level_plys(self.debug_output_path)
 
         logging.debug("----- densify_and_split complete ----------")
 
@@ -3332,7 +3322,7 @@ class GaussianModel:
         selected_pts_mask = torch.where(
             grad_norm >= grad_threshold, True, False
         )
-        logging.debug(f"large grad, {selected_pts_mask.sum()}")
+        # logging.debug(f"large grad, {selected_pts_mask.sum()}")
         # 在上述掩码的基础上，进一步过滤掉那些缩放（scaling）大于一定百分比（self.percent_dense）的场景范围（scene_extent）的点。这样可以确保新添加的点不会太远离原始数据。
         # selected_pts_mask = torch.logical_and(
         #     selected_pts_mask,
@@ -3340,12 +3330,9 @@ class GaussianModel:
         #     <= self.percent_dense * scene_extent,
         # )
         # logging.debug(f"selected_pts_mask true, {selected_pts_mask.sum()}")
-        selected_pts_mask = torch.logical_and(
-            selected_pts_mask, self.voxel_gaussian_array.lod_visible
-        )
-        logging.debug(f"visible, with large grad, {selected_pts_mask.sum()}")
-        tensor_distribution_debug_print("self.voxel_gaussian_array.lod_pixel[visible, with large grad]", self.voxel_gaussian_array.lod_pixel[selected_pts_mask])
-
+        selected_pts_mask = torch.logical_and(selected_pts_mask, self.voxel_gaussian_array.lod_visible)
+        logging.debug(f"visible,large grad norm {selected_pts_mask.sum()}")
+        
         # Should not have children yet. Could have children and expected children's pixel is large enough
         has_children_mask = self.voxel_gaussian_array.has_children_per_gaussian()
         has_no_children_mask = ~has_children_mask
@@ -3358,22 +3345,22 @@ class GaussianModel:
         )
         logging.debug(f"children_lod_pixel_visible_mask true, {children_lod_pixel_visible_mask.sum()}")
         temp_selected_pts_mask = torch.logical_and(selected_pts_mask, has_no_children_mask)
-        logging.debug(f"visible, with large grad, has_children, {temp_selected_pts_mask.sum()}")
-        tensor_distribution_debug_print("self.voxel_gaussian_array.lod_pixel[visible, with large grad, has_children]", self.voxel_gaussian_array.lod_pixel[temp_selected_pts_mask])
+        logging.debug(f"visible,large grad normhas_children, {temp_selected_pts_mask.sum()}")
+        tensor_distribution_debug_print("self.voxel_gaussian_array.lod_pixel[visible,large grad normhas_children]", self.voxel_gaussian_array.lod_pixel[temp_selected_pts_mask])
         
         
-        selected_pts_mask = torch.logical_and(selected_pts_mask, ~has_no_children_mask)
-        logging.debug(f"visible, with large grad, has_no_children, {selected_pts_mask.sum()}")
-        tensor_distribution_debug_print("self.voxel_gaussian_array.lod_pixel[visible, with large grad, has_no_children]", self.voxel_gaussian_array.lod_pixel[selected_pts_mask])
+        selected_pts_mask = torch.logical_and(selected_pts_mask, has_no_children_mask)
+        logging.debug(f"visible,large grad norm  has_no_children, {selected_pts_mask.sum()}")
+        tensor_distribution_debug_print("self.voxel_gaussian_array.lod_pixel[visible,large grad norm  has_no_children]", self.voxel_gaussian_array.lod_pixel[selected_pts_mask])
         selected_pts_mask = torch.logical_and(
             selected_pts_mask, could_has_children_mask
         )
-        tensor_distribution_debug_print("self.voxel_gaussian_array.lod_pixel[visible, with large grad, has_no_children, could_has_children]", self.voxel_gaussian_array.lod_pixel[selected_pts_mask])
-        logging.debug(f"visible, with large grad, has_no_children, could_has_children {selected_pts_mask.sum()}")
+        tensor_distribution_debug_print("self.voxel_gaussian_array.lod_pixel[visible,large grad norm  has_no_children, could_has_children]", self.voxel_gaussian_array.lod_pixel[selected_pts_mask])
+        logging.debug(f"visible,large grad norm  has_no_children, could_has_children {selected_pts_mask.sum()}")
         selected_pts_mask = torch.logical_and(
             selected_pts_mask, children_lod_pixel_visible_mask
         )
-        logging.debug(f"visible, with large grad, has_no_children, could_has_children, children_lod_pixel_visible, {selected_pts_mask.sum()}")
+        logging.debug(f"visible,large grad norm  has_no_children, could_has_children, children_lod_pixel_visible, {selected_pts_mask.sum()}")
 
         # 将克隆得到的新高斯分布的属性添加到模型中
         self.densification_postfix(selected_pts_mask)
@@ -3657,16 +3644,18 @@ class GaussianModel:
         internal_ratio = internal_mask.float().mean()  # 作为 Loss（越大越“实心”）
 
         # 诊断日志
-        with torch.no_grad():
-            dir_rate = (direction_hit_count.float() / float(N)).tolist()
-            logging.debug(
-                "[internal_ratio] N=%d | loss=%.6f | dir_hit_rate +x/-x/+y/-y/+z/-z = %s",
-                N, internal_ratio.item(), ", ".join(f"{r:.3f}" for r in dir_rate)
-            )
-            logging.debug(
-                "[internal_ratio] neighbor_count_hist %s",
-                ", ".join(f"{i}:{int(c)} ({(c.item()/N):.3f})" for i, c in enumerate(hist))
-            )
+        enable_print=False
+        if enable_print:
+            with torch.no_grad():
+                dir_rate = (direction_hit_count.float() / float(N)).tolist()
+                logging.debug(
+                    "[internal_ratio] N=%d | loss=%.6f | dir_hit_rate +x/-x/+y/-y/+z/-z = %s",
+                    N, internal_ratio.item(), ", ".join(f"{r:.3f}" for r in dir_rate)
+                )
+                logging.debug(
+                    "[internal_ratio] neighbor_count_hist %s",
+                    ", ".join(f"{i}:{int(c)} ({(c.item()/N):.3f})" for i, c in enumerate(hist))
+                )
 
         return internal_ratio
 
@@ -3689,6 +3678,9 @@ class GaussianModel:
         """
 
         print("number of gaussians before densify_and_prune: ", self._xyz.shape[0])
+
+        self.voxel_gaussian_array.save_per_level_plys(self.debug_output_path)
+        self.voxel_gaussian_array.save_lod_visible_per_level_plys(self.debug_output_path)
 
         # 计算3D高斯中心的累积梯度并修正NaN值
         grads = self.xyz_gradient_accum / self.denom
