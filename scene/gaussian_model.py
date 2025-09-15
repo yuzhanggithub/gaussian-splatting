@@ -596,6 +596,143 @@ class VoxelGaussianArray:
 
         # tensor_distribution_debug_print("self.lod_pixel", self.lod_pixel, per_dim=True)
 
+    def debug_print_camera(self, viewpoint_camera, tag="cam"):
+        W2V_raw = viewpoint_camera.world_view_transform
+        W2V = W2V_raw.detach().float().cpu()
+
+        # 打印矩阵本体
+        torch.set_printoptions(precision=6, sci_mode=False)
+        print(f"[{tag}] world_view_transform shape={tuple(W2V.shape)}")
+        print(W2V.numpy())
+
+        # 粗判：行/列 布局（看平移在最后一行还是最后一列更“像”）
+        t_col = torch.linalg.norm(W2V[:3, 3])
+        t_row = torch.linalg.norm(W2V[3, :3])
+        layout = "row-major (row-vector/right-mul)" if t_row > t_col*2 else "col-major (col-vector/left-mul)"
+        print(f"[{tag}] layout guess: {layout} | ||t_col||={t_col:.6f}, ||t_row||={t_row:.6f}")
+
+        # 计算逆矩阵
+        W2V_inv = torch.linalg.inv(W2V)
+
+        # 拿相机中心（世界坐标）两种索引方式都取一下看哪个像
+        cam_center_world_row = W2V_inv[3, :3]
+        cam_center_world_col = W2V_inv[:3, 3]
+        print(f"[{tag}] camera center (row idx): {cam_center_world_row.numpy()}")
+        print(f"[{tag}] camera center (col idx): {cam_center_world_col.numpy()}")
+
+        # 让“世界相机中心”去相机坐标：哪种乘法/方向更接近(0,0,0)?
+        c_h_row = torch.cat([cam_center_world_row, torch.tensor([1.0])])
+        c_h_col = torch.cat([cam_center_world_col, torch.tensor([1.0])])
+
+        # 四种候选：M 视为 w2v 或 c2w，行乘或列乘
+        err_col_w2v = torch.linalg.norm((W2V @ c_h_col)[:3])        # 列乘, 直接 W2V
+        err_row_w2v = torch.linalg.norm((c_h_row @ W2V)[:3])        # 行乘, 直接 W2V
+        err_col_c2w = torch.linalg.norm((W2V_inv @ c_h_col)[:3])    # 列乘, 用 inv
+        err_row_c2w = torch.linalg.norm((c_h_row @ W2V_inv)[:3])    # 行乘, 用 inv
+
+        errs = torch.tensor([err_col_w2v, err_row_w2v, err_col_c2w, err_row_c2w])
+        modes = ["col * W2V (assume W2V=w2v)",
+                "row * W2V (assume W2V=w2v)",
+                "col * inv(W2V) (assume W2V=c2w)",
+                "row * inv(W2V) (assume W2V=c2w)"]
+        best = int(torch.argmin(errs))
+        for i, e in enumerate(errs):
+            print(f"[{tag}] mode[{i}] {modes[i]} -> ||cam_center||={e:.6f}")
+        print(f"[{tag}] ==> recommended mode: {modes[best]} (min norm)")
+
+        # 再用一个世界点做 sanity check（比如世界原点）
+        Pw = torch.tensor([[0.,0.,0.,1.]], dtype=W2V.dtype)
+        col_w2v = (W2V      @ Pw.T).T
+        row_w2v = (Pw       @ W2V)
+        col_c2w = (W2V_inv  @ Pw.T).T
+        row_c2w = (Pw       @ W2V_inv)
+        print(f"[{tag}] Pw=[0,0,0,1] -> col*W2V  : {col_w2v.numpy()}")
+        print(f"[{tag}] Pw=[0,0,0,1] -> row*W2V  : {row_w2v.numpy()}")
+        print(f"[{tag}] Pw=[0,0,0,1] -> col*inv  : {col_c2w.numpy()}")
+        print(f"[{tag}] Pw=[0,0,0,1] -> row*inv  : {row_c2w.numpy()}")
+
+        # 小结：打印这帧推荐的“世界->相机”变换实现方式
+        if best == 0:
+            rec = "cam = (W2V @ hom.T).T   # 列向量左乘；W2V 已是 w2v"
+        elif best == 1:
+            rec = "cam = hom @ W2V        # 行向量右乘；W2V 已是 w2v"
+        elif best == 2:
+            rec = "cam = (inv(W2V) @ hom.T).T   # 列向量左乘；W2V 是 c2w，用逆"
+        else:
+            rec = "cam = hom @ inv(W2V)         # 行向量右乘；W2V 是 c2w，用逆"
+        print(f"[{tag}] use this for world->camera: {rec}")
+            
+    def frustum_mask_spheres(self, viewpoint_camera, voxel_translation: torch.Tensor, voxel_scales: torch.Tensor) -> torch.Tensor:
+        """
+        屏幕矩形裁剪（row-major 版，与 3DGS 原仓库统一）:
+        - 世界点用行向量右乘 world_view_transform
+        - 投影到像素 (u,v)，半径 -> 像素半径
+        - 判断是否和屏幕矩形相交
+        """
+
+        device = voxel_translation.device
+        dtype  = voxel_translation.dtype
+        N = voxel_translation.shape[0]
+
+        # --- 统一 scale 形状到 (N,) ---
+        vs = voxel_scales
+        if vs.ndim == 2 and vs.shape[1] == 1:
+            vs = vs.squeeze(1)
+        elif vs.ndim == 2 and vs.shape[1] == 3:
+            vs = vs.max(dim=1).values
+        else:
+            vs = vs.view(-1)
+        vs = vs.to(device=device, dtype=dtype)
+
+        # --- 世界 -> 相机 (行向量右乘) ---
+        W2V = viewpoint_camera.world_view_transform.to(device=device, dtype=dtype)  # row-major
+        ones = torch.ones((N, 1), dtype=dtype, device=device)
+        hom  = torch.cat([voxel_translation, ones], dim=1)  # (N,4)
+        cam  = hom @ W2V                                    # (N,4)
+        x, y, z = cam[:,0], cam[:,1], cam[:,2]
+
+        # --- 深度（3DGS 里约定 -Z 前向） ---
+        # zf = (-z).clamp_min(torch.finfo(dtype).eps)
+        zf = (z).clamp_min(torch.finfo(dtype).eps)
+
+        # --- 相机内参 ---
+        if hasattr(viewpoint_camera, "fx") and hasattr(viewpoint_camera, "fy"):
+            fx = torch.as_tensor(float(viewpoint_camera.fx), device=device, dtype=dtype)
+            fy = torch.as_tensor(float(viewpoint_camera.fy), device=device, dtype=dtype)
+        else:
+            fovx = float(viewpoint_camera.FoVx)
+            fovy = float(viewpoint_camera.FoVy)
+            fx = torch.as_tensor(
+                viewpoint_camera.image_width / (2.0 * torch.tan(torch.tensor(0.5 * fovx, device=device, dtype=dtype))),
+                device=device, dtype=dtype
+            )
+            fy = torch.as_tensor(
+                viewpoint_camera.image_height / (2.0 * torch.tan(torch.tensor(0.5 * fovy, device=device, dtype=dtype))),
+                device=device, dtype=dtype
+            )
+
+        cx = torch.as_tensor(getattr(viewpoint_camera, "cx", viewpoint_camera.image_width * 0.5), device=device, dtype=dtype)
+        cy = torch.as_tensor(getattr(viewpoint_camera, "cy", viewpoint_camera.image_height * 0.5), device=device, dtype=dtype)
+        W  = torch.as_tensor(viewpoint_camera.image_width,  device=device, dtype=dtype)
+        H  = torch.as_tensor(viewpoint_camera.image_height, device=device, dtype=dtype)
+
+        # --- 投影到像素 ---
+        u = fx * (x / zf) + cx
+        v = fy * (y / zf) + cy
+
+        # --- 半径 -> 像素半径 ---
+        fmax = torch.maximum(fx, fy)
+        rpx  = fmax * (vs / zf)
+
+        # --- 矩形裁剪 ---
+        in_front = (zf + vs) > torch.finfo(dtype).eps
+        hit_x = (u + rpx) >= 0.0
+        hit_x &= (u - rpx) < W
+        hit_y = (v + rpx) >= 0.0
+        hit_y &= (v - rpx) < H
+
+        return in_front & hit_x & hit_y
+
     def update_lod_visible(self, max_voxel_level):
         # logging.debug("----- update_lod_visible ----------")
         # Update per-voxel LOD pixel value
@@ -619,8 +756,10 @@ class VoxelGaussianArray:
             N, dtype=torch.bool, device=self.voxel_based_scales.device
         )
 
+        in_frustum_mask = self.frustum_mask_spheres(self.viewpoint_camera, self.voxel_based_translations, self.voxel_based_scales)
+
         # Start with voxels at level 0 visible
-        cur_visible_mask = (self.nearest_voxel_levels == 0) & self_lod_pixel_mask
+        cur_visible_mask = (self.nearest_voxel_levels == 0) & self_lod_pixel_mask & in_frustum_mask
         # tensor_debug_print("cur_visible_mask", cur_visible_mask)
 
         # Iterate from level 0 up to max_voxel_level (or while there are children)
