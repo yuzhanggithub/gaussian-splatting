@@ -1836,8 +1836,13 @@ class GaussianModel:
             f"child_idx_all has shape {tuple(child_idx_all.shape)}, expected ({num_parents}, >= {num_children_per_parent})"
 
         # Strategy: pick the first K children per parent (or customize a selection policy here)
-        child_idx = child_idx_all[:, :num_children_per_parent]           # [num_parents, K]
-        children_relative_position_index_hash = child_idx.reshape(-1)    # [num_gaussians]
+        # indices you want in raw code space
+        selected_raw = [0, 3, 5, 6]
+
+        # apply that selection along axis=1
+        child_idx = child_idx_all[:, selected_raw]               # shape [num_parents, 4]
+
+        children_relative_position_index_hash = child_idx.reshape(-1)
 
         array.relative_position_index_hash = children_relative_position_index_hash
         array.combined_hash = self.get_combined_hash(array.root_voxel_hash, array.relative_position_index_hash)
