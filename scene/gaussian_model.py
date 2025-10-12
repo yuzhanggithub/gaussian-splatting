@@ -3299,13 +3299,59 @@ class GaussianModel:
         # tensor_debug_print(
         #     "selected_pts_new_add_voxel_length", selected_pts_new_add_voxel_length
         # )
-        selected_pts_new_add_voxel_based_translation = original_voxel_based_translation[
-            selected_pts_mask
-        ] + diff_translation_direction_voxel_index[
-            selected_pts_mask
-        ] * selected_pts_new_add_voxel_length.unsqueeze(
-            1
-        )
+        # selected_pts_new_add_voxel_based_translation = original_voxel_based_translation[
+        #     selected_pts_mask
+        # ] + diff_translation_direction_voxel_index[
+        #     selected_pts_mask
+        # ] * selected_pts_new_add_voxel_length.unsqueeze(
+        #     1
+        # )
+        # Now let's use the real position and voxel it.
+        # selected_pts_new_add_voxel_based_translation = self.get_nearest_voxel_center(original_voxel_nearest_level[selected_pts_mask], self._xyz[selected_pts_mask])
+        # Disjoint masks for clarity
+        moved_only_mask   = voxel_moved_mask
+        large_only_mask   = voxel_with_large_scaling_mask & (~voxel_moved_mask)
+
+        N = self._xyz.shape[0]
+        device = self._xyz.device
+        dtype  = self._xyz.dtype
+
+        # If you currently have the COMPACT vector (length S == selected_pts_mask.sum()):
+        #   selected_pts_new_add_voxel_length_compact: shape [S]
+        # Expand it to FULL length first:
+        selected_pts_new_add_voxel_length_full = torch.zeros(N, device=device, dtype=self._xyz.dtype)
+        selected_pts_new_add_voxel_length_full[selected_pts_mask] = selected_pts_new_add_voxel_length  # the compact one
+
+        # Sanity checks (keep during debugging)
+        assert selected_pts_mask.numel() == N
+        assert moved_only_mask.numel()   == N
+        assert large_only_mask.numel()   == N
+        assert selected_pts_new_add_voxel_length_full.shape[0] == N
+
+        # Now proceed in FULL space only
+        result = torch.empty_like(self._xyz)
+
+        # Branch A: moved points
+        if moved_only_mask.any():
+            result[moved_only_mask] = self.get_nearest_voxel_center(
+                original_voxel_nearest_level[moved_only_mask],
+                self._xyz[moved_only_mask],
+            )
+
+        # Branch B: large-scaling but NOT moved
+        if large_only_mask.any():
+            length_large = selected_pts_new_add_voxel_length_full[large_only_mask]  # shape [L]
+            result[large_only_mask] = (
+                original_voxel_based_translation[large_only_mask]
+                + diff_translation_direction_voxel_index[large_only_mask]
+                * length_large.unsqueeze(1)  # broadcast to [L, D]
+            )
+
+        # If you only need selected subset:
+        selected_pts_new_add_voxel_based_translation = result[selected_pts_mask]
+
+
+
         selected_pts_new_add_relative_position_index_hash = (
             self.get_relative_position_index_hash(
                 selected_pts_new_add_levels,
